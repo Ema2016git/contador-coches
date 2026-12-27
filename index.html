@@ -256,7 +256,7 @@ h1 {
 <div class="app">
   <header class="head">
     <div class="head-row">
-      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v11</span></h1>
+      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v12</span></h1>
       <div class="total" aria-live="polite"><span id="total">0</span><small id="total-label">coches</small></div>
     </div>
     <div class="bar" id="bar" role="img" aria-label="Reparto por colores"></div>
@@ -466,7 +466,7 @@ function reset() {
 
 /* ---------- Detección en el dispositivo ---------- */
 /* El modelo COCO-SSD encuentra los coches en la imagen; el color sale de los píxeles de la carrocería. */
-const VERSION = 11;
+const VERSION = 12;
 const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
 const LIBS = [
   ["tf", ["https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
@@ -645,6 +645,7 @@ function predict(t, now) {
 function countTrack(t) {
   t.counted = true;
   t.color = topVote(t.votes);
+  if (!ONLY.includes(t.color)) return;      // otros colores se siguen, pero no se suman
   add(t.color);
   flash("Coche " + NAME[t.color] + " contado.", 2000);
 }
@@ -788,45 +789,26 @@ function gateReset() {
   gate.bg = null; gate.frames = 0; gate.active = false; gate.wait = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
 }
 
-/* Colores vecinos: se suman al decidir si algo es "de un solo color", porque un mismo coche
-   da tonos cercanos según la luz. */
-const NEAR = {
-  rojo: ["naranja", "marron"], naranja: ["rojo", "amarillo", "marron"], amarillo: ["naranja", "marron"],
-  marron: ["rojo", "naranja", "amarillo"], verde: [], azul: [], otro: [],
-  negro: ["gris"], gris: ["negro", "plata"], plata: ["gris", "blanco"], blanco: ["plata"]
-};
-const FAST_MS = 600;            // tiempo máximo dentro de la franja para que cuente como rápido
+/* Solo se cuentan estos colores. Lo que se mueva y sea de otro color se ignora. */
+const ONLY = ["rojo", "verde"];
 
-/* Decide qué ha pasado por la franja. Solo cuenta lo que es de un color:
-   normalmente una cosa; dos si cruzan juntas dos de colores vivos distintos. */
+/* Decide qué ha pasado por la franja: un coche por cada color permitido que ocupe
+   una parte clara de lo que se ha movido (las ruedas y sombras oscuras no estorban). */
 function gateColors(votes) {
-  let totalV = 0, chroma = 0;
-  for (const c in votes) { totalV += votes[c]; if (CHROMA[c]) chroma += votes[c]; }
+  let totalV = 0;
+  for (const c in votes) totalV += votes[c];
   if (!totalV) return [];
-  const sorted = Object.keys(votes).sort((a, b) => votes[b] - votes[a]);
-  const family = c => votes[c] + NEAR[c].reduce((n, k) => n + (votes[k] || 0), 0);
-  if (chroma / totalV >= 0.35) {
-    const ch = sorted.filter(c => CHROMA[c]), top = ch[0], second = ch[1];
-    if (ch[2] && votes[ch[2]] >= 0.2 * chroma && !NEAR[top].includes(ch[2]) && !NEAR[second].includes(ch[2])) return [];   // tres colores: no es de un color
-    if (second && !NEAR[top].includes(second) && votes[second] >= 0.3 * totalV && votes[second] >= 0.6 * votes[top]) return [top, second];
-    return family(top) / chroma >= 0.6 ? [top] : [];
-  }
-  const top = sorted.filter(c => !CHROMA[c])[0];
-  return top && family(top) / totalV >= 0.6 ? [top] : [];
+  return ONLY.filter(c => (votes[c] || 0) >= 0.25 * totalV);
 }
 
-function gateFinish(now, forced) {
+/* Da igual que pase rápido o lento: si se mueve por la franja y es rojo o verde, es un coche. */
+function gateFinish(now) {
   const dur = gate.last - gate.start;
   if (gate.n >= 2) {
-    if (forced || dur > FAST_MS) {
-      flash("Paso lento: no se cuenta.", 1500);
-      dlog("paso lento " + Math.round(dur) + "ms");
-    } else {
-      const cols = gateColors(gate.votes);
-      for (const c of cols) add(c);
-      flash(cols.length ? "Paso contado: " + cols.map(c => NAME[c]).join(" y ") + "." : "Varios colores: no se cuenta.", 1500);
-      dlog("paso " + (cols.join("+") || "varios colores") + " " + Math.round(dur) + "ms pico " + gate.peak);
-    }
+    const cols = gateColors(gate.votes);
+    for (const c of cols) add(c);
+    flash(cols.length ? "Coche contado: " + cols.map(c => NAME[c]).join(" y ") + "." : "No es rojo ni verde: no se cuenta.", 1500);
+    dlog("paso " + (cols.join("+") || "otro color") + " " + Math.round(dur) + "ms pico " + gate.peak);
   }
   gate.active = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
 }
@@ -884,7 +866,7 @@ function gateTick(v, now) {
     } else if (zone >= off) {
       gate.last = now; gate.n++; gate.peak = Math.max(gate.peak, zone);
       for (const c in fv) gate.votes[c] = (gate.votes[c] || 0) + fv[c];
-      if (now - gate.start > 2500) { gateFinish(now, true); gate.wait = true; gate.clearAt = now; }   // algo parado en la franja
+      if (now - gate.start > 2500) { gateFinish(now); gate.wait = true; gate.clearAt = now; }   // algo parado en la franja
     } else if (now - gate.last > 160) {
       gateFinish(now);
     }
@@ -930,8 +912,8 @@ function setMode(m, user) {
   $("m-fija").setAttribute("aria-pressed", mode === "fija");
   $("m-mano").setAttribute("aria-pressed", mode === "mano");
   $("modehint").textContent = mode === "fija"
-    ? "Cámara fija: apoya el dispositivo sin moverlo. Cuenta lo que cruce rápido la franja central y sea de un solo color, una vez por paso."
-    : "Cámara en mano: reconoce los coches y cuenta cada uno una sola vez mientras siga a la vista.";
+    ? "Cámara fija: apoya el dispositivo sin moverlo. Cuenta todo lo rojo o verde que se mueva por la franja central, rápido o lento, una vez por paso."
+    : "Cámara en mano: reconoce los coches y cuenta solo los rojos y los verdes, cada uno una vez mientras siga a la vista.";
   if (user && cam.on) { camStop(); camStart(false); }
 }
 
@@ -1043,9 +1025,9 @@ async function countPhoto(file) {
     URL.revokeObjectURL(url);
     const dets = (await model.detect(cv, 50, 0.4)).filter(d => VEHICLES[d.class]);
     const batch = {};
-    for (const d of dets) { const c = carColor(cx, d.bbox); batch[c] = (batch[c] || 0) + 1; }
-    const n = dets.length;
-    if (!n) { flash("No he visto ningún coche en la foto.", 5000); return; }
+    let n = 0;
+    for (const d of dets) { const c = carColor(cx, d.bbox); if (ONLY.includes(c)) { batch[c] = (batch[c] || 0) + 1; n++; } }
+    if (!n) { flash("No he visto ningún coche rojo ni verde en la foto.", 5000); return; }
     for (const id in batch) state.counts[id] += batch[id];
     state.log.push({ batch });
     if (state.log.length > 500) state.log.shift();
