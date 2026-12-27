@@ -452,16 +452,47 @@ function reset() {
 const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
 let modelPromise = null;
 
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    const s = document.createElement("script");
+    const timer = setTimeout(() => rej(new Error("tiempo agotado cargando " + src)), 90000);
+    s.onload = () => { clearTimeout(timer); res(); };
+    s.onerror = () => { clearTimeout(timer); s.remove(); rej(new Error("no se pudo cargar " + src)); };
+    s.src = src;
+    document.head.appendChild(s);
+  });
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 function loadModel() {
   if (!modelPromise) {
     modelPromise = (async () => {
       for (let i = 0; i < 100 && !(window.tf && window.cocoSsd); i++) await new Promise(r => setTimeout(r, 150));
       if (!(window.tf && window.cocoSsd)) throw new Error("no se cargaron las librerías de detección");
       await tf.ready();
-      return Promise.race([
-        cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: "model/model.json" }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error("tiempo agotado descargando el modelo")), 120000))
-      ]);
+      /* El modelo va en archivos .js (pesos en base64) para cargarlo con <script>, sin fetch. */
+      const files = ["model/model.js", "model/w1.js", "model/w2.js", "model/w3.js", "model/w4.js", "model/w5.js"];
+      for (let i = 0; i < files.length; i++) {
+        hold("Cargando el detector de coches: parte " + (i + 1) + " de " + files.length + " · v" + VERSION);
+        await loadScript(files[i]);
+      }
+      const m = window.__MODEL, parts = (window.__W || []).map(b64ToBytes);
+      if (!m || parts.length !== 5) throw new Error("modelo incompleto");
+      window.__W = null;
+      const data = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      let off = 0;
+      for (const p of parts) { data.set(p, off); off += p.length; }
+      hold("Preparando el detector de coches · v" + VERSION);
+      const handler = tf.io.fromMemory({
+        modelTopology: m.modelTopology, format: m.format,
+        generatedBy: m.generatedBy, convertedBy: m.convertedBy,
+        weightSpecs: m.weightsManifest.flatMap(g => g.weights),
+        weightData: data.buffer
+      });
+      return cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: handler });
     })();
     modelPromise.catch(() => { modelPromise = null; });
   }
@@ -518,7 +549,7 @@ function carColor(ctx, box) {
 
 /* ---------- Cámara en directo con seguimiento ---------- */
 /* Cada coche detectado se sigue de un fotograma al siguiente y se suma una sola vez. */
-const VERSION = 4;
+const VERSION = 5;
 const cam = { on: false, stream: null, model: null, fails: 0, status: "", n: 0, t0: 0, rate: 0, err: "" };
 const tracks = [];
 const work = document.createElement("canvas");

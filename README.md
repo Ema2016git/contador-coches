@@ -10,7 +10,7 @@ Página para el móvil que cuenta los coches de cada color.
 ## Cómo funciona
 
 - La detección se hace en el dispositivo con TensorFlow.js y el modelo COCO-SSD
-  (`ssdlite_mobilenet_v2`), guardado en `model/`. No se envía ninguna imagen a ningún servidor.
+  (`ssdlite_mobilenet_v2`), guardado en `model/` como archivos `.js` (pesos en base64) para cargarlo sin `fetch`. No se envía ninguna imagen a ningún servidor.
 - El color sale de los píxeles de la carrocería, así que puede fallar con sombras, reflejos o de noche.
 - La cuenta se guarda en el navegador del dispositivo (localStorage).
 
@@ -24,4 +24,4 @@ Hay que servir la carpeta por HTTP (la cámara y el modelo no funcionan abriendo
 
 El modelo de `model/` es el COCO-SSD de TensorFlow.js (licencia Apache 2.0), descargado de
 `storage.googleapis.com/tfjs-models/savedmodel/ssdlite_mobilenet_v2`. Los archivos de pesos
-se han renombrado con extensión `.bin`.
+se han convertido a archivos `.js` con los mismos datos en base64.
