@@ -7,9 +7,7 @@
 <meta name="claude:search" content="Contador para el móvil que cuenta los coches de cada color. Se enciende la cámara, se apunta a los coches y el propio móvil los detecta y los va sumando solo por color; también se puede contar con una foto o tocar un color para sumar a mano. Muestra el total, una barra con el reparto por colores y permite deshacer, copiar el resumen y poner a cero. También llamado tally counter o conteo de tráfico por color.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
-<!-- Detección de coches en el propio dispositivo: TensorFlow.js + COCO-SSD, con el modelo en ./model -->
-<script defer src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<!-- Detección de coches en el propio dispositivo: TensorFlow.js + COCO-SSD (se cargan al encender la cámara), con el modelo en ./model -->
 <style>
 /* Idea: señal de carretera. Cabecera con el total y el reparto, cámara, rejilla de teclas por color, barra de acciones abajo. */
 :root {
@@ -127,11 +125,11 @@ h1 {
   font-size: 18px;
 }
 .photo:disabled { opacity: .6; cursor: progress; }
-.photo.alt { background: var(--surface); color: var(--ink); border: 1px solid var(--line); }
+.photo.alt { min-height: 44px; font-size: 16px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); }
 .photo.on { background: var(--ink); color: var(--bg); }
-.cam { position: relative; height: 230px; border-radius: 10px; overflow: hidden; background: #000; }
+.cam { position: relative; aspect-ratio: 4 / 3; max-height: 46vh; min-height: 200px; border-radius: 10px; overflow: hidden; background: #000; }
 .cam[hidden] { display: none; }
-.cam video, .cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cam video, .cam canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
 .cam video { object-fit: cover; }
 .live {
   position: absolute; top: 8px; left: 8px;
@@ -142,6 +140,7 @@ h1 {
 }
 .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #ff4336; }
 
+.log[hidden] { display: none; }
 .log {
   margin: 0; padding: 6px 8px;
   max-height: 150px; overflow: auto;
@@ -260,14 +259,14 @@ h1 {
     <div class="bar" id="bar" role="img" aria-label="Reparto por colores"></div>
     <p class="hint" id="hint">Enciende la cámara, apunta a los coches y se cuentan solos.</p>
     <div class="cam" id="camwrap" hidden>
-      <video id="video" playsinline muted></video>
+      <video id="video" playsinline muted autoplay></video>
       <canvas id="overlay" aria-hidden="true"></canvas>
       <span class="live">Contando</span>
     </div>
     <button type="button" class="photo" id="cam">Encender cámara</button>
-    <button type="button" class="photo alt" id="photo" hidden>Contar con una foto</button>
+    <button type="button" class="photo alt" id="photo">Contar con una foto</button>
     <input type="file" id="file" accept="image/*" capture="environment" hidden>
-    <pre class="log" id="log" aria-label="Registro de diagnóstico"></pre>
+    <pre class="log" id="log" aria-label="Registro de diagnóstico" hidden></pre>
   </header>
 
   <main class="grid" id="grid"></main>
@@ -459,8 +458,30 @@ function reset() {
 
 /* ---------- Detección en el dispositivo ---------- */
 /* El modelo COCO-SSD encuentra los coches en la imagen; el color sale de los píxeles de la carrocería. */
+const VERSION = 8;
 const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
+const LIBS = [
+  ["tf", ["https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
+          "https://unpkg.com/@tensorflow/tfjs@4.22.0/dist/tf.min.js"]],
+  ["cocoSsd", ["https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js",
+               "https://unpkg.com/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"]]
+];
 let modelPromise = null;
+
+/* Registro de pasos: solo se enseña en pantalla si algo falla. No guarda imágenes ni sale del dispositivo. */
+const diag = { ev: [], t0: Date.now() };
+function dlog(msg, show) {
+  diag.ev.push((Math.round((Date.now() - diag.t0) / 100) / 10) + "s " + String(msg).slice(0, 200));
+  if (diag.ev.length > 60) diag.ev.splice(10, 1);
+  const box = document.getElementById("log");
+  if (!box) return;
+  if (show) box.hidden = false;
+  box.textContent = "REGISTRO v" + VERSION + "\n" + diag.ev.slice(-12).join("\n");
+  box.scrollTop = box.scrollHeight;
+}
+const errText = e => String((e && ((e.name ? e.name + ": " : "") + (e.message || ""))) || e).slice(0, 160);
+addEventListener("error", e => dlog("ERROR " + (e.message || "") + " @" + (e.filename || "").split("/").pop() + ":" + e.lineno, true));
+addEventListener("unhandledrejection", e => dlog("RECHAZO " + errText(e.reason), true));
 
 function loadScript(src) {
   return new Promise((res, rej) => {
@@ -477,35 +498,55 @@ function b64ToBytes(b64) {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
+
 function loadModel() {
   if (!modelPromise) {
     modelPromise = (async () => {
-      for (let i = 0; i < 100 && !(window.tf && window.cocoSsd); i++) await new Promise(r => setTimeout(r, 150));
-      if (!(window.tf && window.cocoSsd)) throw new Error("no se cargaron las librerías de detección");
-      await tf.ready();
+      /* Librerías: se prueba una segunda dirección si la primera falla. */
+      for (const [name, urls] of LIBS) {
+        for (let i = 0; i < urls.length && !window[name]; i++) {
+          hold("Cargando el detector de coches: librerías · v" + VERSION);
+          try { await loadScript(urls[i]); } catch (e) { dlog("fallo librería " + errText(e)); }
+        }
+        if (!window[name]) throw new Error("no se cargaron las librerías de detección (" + name + ")");
+      }
+      try { await tf.ready(); } catch (e) { dlog("fallo tf.ready " + errText(e)); }
       /* El modelo va en archivos .js (pesos en base64) para cargarlo con <script>, sin fetch. */
       const files = ["model/model.js", "model/w1.js", "model/w2.js", "model/w3.js", "model/w4.js", "model/w5.js"];
       for (let i = 0; i < files.length; i++) {
         hold("Cargando el detector de coches: parte " + (i + 1) + " de " + files.length + " · v" + VERSION);
-        await loadScript(files[i]);
-        dlog("cargado " + files[i]);
+        try { await loadScript(files[i]); }
+        catch (e) { dlog("reintento " + files[i]); await loadScript(files[i] + "?r=1"); }
       }
       const m = window.__MODEL, parts = (window.__W || []).map(b64ToBytes);
-      if (!m || parts.length !== 5) throw new Error("modelo incompleto");
-      window.__W = null;
+      if (!m || parts.length !== 5 || parts.some(p => !p.length)) throw new Error("modelo incompleto");
       const data = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
       let off = 0;
       for (const p of parts) { data.set(p, off); off += p.length; }
-      hold("Preparando el detector de coches · v" + VERSION);
-      const handler = tf.io.fromMemory({
+      const make = () => tf.io.fromMemory({
         modelTopology: m.modelTopology, format: m.format,
         generatedBy: m.generatedBy, convertedBy: m.convertedBy,
         weightSpecs: m.weightsManifest.flatMap(g => g.weights),
-        weightData: data.buffer
+        weightData: data.buffer.slice(0)
       });
-      dlog("pesos listos " + data.length + " bytes, backend " + tf.getBackend());
-      const model = await cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: handler });
-      dlog("modelo listo");
+      const probe = document.createElement("canvas");
+      probe.width = 160; probe.height = 120;
+      probe.getContext("2d").fillRect(0, 0, 160, 120);
+      hold("Preparando el detector de coches · v" + VERSION);
+      let model;
+      try {
+        model = await cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: make() });
+        await model.detect(probe, 5, 0.3);
+      } catch (e) {
+        /* Si la aceleración gráfica falla en este dispositivo, se usa el procesador (más lento). */
+        dlog("fallo con " + tf.getBackend() + ": " + errText(e) + " -> cpu");
+        await tf.setBackend("cpu");
+        await tf.ready();
+        model = await cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: make() });
+        await model.detect(probe, 5, 0.3);
+      }
+      window.__W = null;
+      dlog("modelo listo, backend " + tf.getBackend());
       return model;
     })();
     modelPromise.catch(() => { modelPromise = null; });
@@ -540,72 +581,36 @@ const CHROMA = { rojo: 1, azul: 1, verde: 1, amarillo: 1, naranja: 1, marron: 1,
 
 /* Color de un coche: franja central de su recuadro (puertas y capó, sin ruedas ni cielo). */
 function carColor(ctx, box) {
-  const [x, y, w, h] = box;
-  const x0 = Math.max(0, Math.floor(x + w * 0.22)), y0 = Math.max(0, Math.floor(y + h * 0.38));
-  const rw = Math.max(2, Math.floor(w * 0.56)), rh = Math.max(2, Math.floor(h * 0.3));
-  const cw = Math.min(rw, ctx.canvas.width - x0), ch = Math.min(rh, ctx.canvas.height - y0);
-  if (cw < 2 || ch < 2) return "otro";
-  const d = ctx.getImageData(x0, y0, cw, ch).data;
-  const step = Math.max(1, Math.floor(Math.sqrt(cw * ch / 500)));
-  const votes = {};
-  let n = 0, chroma = 0;
-  for (let j = 0; j < ch; j += step) for (let i = 0; i < cw; i += step) {
-    const p = (j * cw + i) * 4;
-    const c = pixelColor(d[p], d[p + 1], d[p + 2]);
-    votes[c] = (votes[c] || 0) + 1; n++;
-    if (CHROMA[c]) chroma++;
-  }
-  const useChroma = chroma / n >= 0.3;
-  let best = "otro", bv = -1;
-  for (const c in votes) if (!!CHROMA[c] === useChroma && votes[c] > bv) { best = c; bv = votes[c]; }
-  return best;
+  try {
+    const [x, y, w, h] = box;
+    const x0 = Math.max(0, Math.floor(x + w * 0.22)), y0 = Math.max(0, Math.floor(y + h * 0.38));
+    const rw = Math.max(2, Math.floor(w * 0.56)), rh = Math.max(2, Math.floor(h * 0.3));
+    const cw = Math.min(rw, ctx.canvas.width - x0), ch = Math.min(rh, ctx.canvas.height - y0);
+    if (cw < 2 || ch < 2) return "otro";
+    const d = ctx.getImageData(x0, y0, cw, ch).data;
+    const step = Math.max(1, Math.floor(Math.sqrt(cw * ch / 500)));
+    const votes = {};
+    let n = 0, chroma = 0;
+    for (let j = 0; j < ch; j += step) for (let i = 0; i < cw; i += step) {
+      const p = (j * cw + i) * 4;
+      const c = pixelColor(d[p], d[p + 1], d[p + 2]);
+      votes[c] = (votes[c] || 0) + 1; n++;
+      if (CHROMA[c]) chroma++;
+    }
+    const useChroma = chroma / n >= 0.3;
+    let best = "otro", bv = -1;
+    for (const c in votes) if (!!CHROMA[c] === useChroma && votes[c] > bv) { best = c; bv = votes[c]; }
+    return best;
+  } catch (e) { return "otro"; }
 }
 
 /* ---------- Cámara en directo con seguimiento ---------- */
 /* Cada coche detectado se sigue de un fotograma al siguiente y se suma una sola vez. */
-const VERSION = 7;
-
-/* Registro de diagnóstico: los pasos de la cámara se guardan en la base de datos de la página
-   para poder ver desde fuera en qué punto falla. No guarda imágenes. */
-const diag = { id: "s" + Date.now(), ev: [], db: null, busy: false, dirty: false, fails: 0, t0: Date.now() };
-function dlog(msg) {
-  diag.ev.push((Math.round((Date.now() - diag.t0) / 100) / 10) + "s " + String(msg).slice(0, 200));
-  if (diag.ev.length > 90) diag.ev.splice(15, 1);
-  const box = document.getElementById("log");
-  if (box) { box.textContent = "REGISTRO v" + VERSION + "\n" + diag.ev.slice(-14).join("\n"); box.scrollTop = box.scrollHeight; }
-  diag.dirty = true;
-  dflush();
-}
-async function dflush() {
-  if (diag.busy || !diag.dirty || diag.db === false) return;
-  diag.busy = true;
-  try {
-    if (diag.db === null) {
-      const use = window.claude && window.claude.use;
-      diag.db = (use ? await use("db") : null) || false;
-      diag.ev.push("claude " + !!window.claude + " use " + !!use + " db " + !!diag.db);
-    }
-    if (diag.db) {
-      diag.dirty = false;
-      await diag.db.doc("diag/" + diag.id).set({
-        v: VERSION, ua: navigator.userAgent, at: new Date().toISOString(), ev: diag.ev.slice()
-      });
-    }
-  } catch (e) {
-    diag.dirty = true;
-    if (++diag.fails > 3) diag.db = false;
-  } finally {
-    diag.busy = false;
-    if (diag.dirty && diag.db) setTimeout(dflush, 1500);
-  }
-}
-const errText = e => String((e && ((e.name ? e.name + ": " : "") + (e.message || ""))) || e).slice(0, 160);
-addEventListener("error", e => dlog("ERROR " + (e.message || "") + " @" + (e.filename || "").split("/").pop() + ":" + e.lineno));
-addEventListener("unhandledrejection", e => dlog("RECHAZO " + errText(e.reason)));
-const cam = { on: false, stream: null, model: null, fails: 0, status: "", n: 0, t0: 0, rate: 0, err: "" };
+const cam = { on: false, run: 0, stream: null, model: null, fails: 0, status: "", n: 0, t0: 0, rate: 0, tLog: 0 };
 const tracks = [];
 const work = document.createElement("canvas");
 const wctx = work.getContext("2d", { willReadFrequently: true });
+const CAM_FLAG = "contador-coches-cam";
 
 function iou(a, b) {
   const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
@@ -639,7 +644,8 @@ function updateTracks(dets, now) {
     const t = tracks[ti], c = carColor(wctx, dets[di].bbox);
     t.box = dets[di].bbox; t.seen = now; t.hits++;
     t.votes[c] = (t.votes[c] || 0) + 1;
-    if (!t.counted && t.hits >= 3) {
+    /* Se cuenta al verlo 3 veces, o 2 si el dispositivo analiza despacio. */
+    if (!t.counted && (t.hits >= 3 || (t.hits >= 2 && now - t.first > 700))) {
       t.counted = true;
       t.color = topVote(t.votes);
       add(t.color);
@@ -649,9 +655,10 @@ function updateTracks(dets, now) {
   dets.forEach((d, di) => {
     if (usedD.has(di)) return;
     const c = carColor(wctx, d.bbox);
-    tracks.push({ box: d.bbox, seen: now, hits: 1, votes: { [c]: 1 }, counted: false, color: null });
+    tracks.push({ box: d.bbox, first: now, seen: now, hits: 1, votes: { [c]: 1 }, counted: false, color: null });
   });
-  for (let i = tracks.length - 1; i >= 0; i--) if (now - tracks[i].seen > 2000) tracks.splice(i, 1);
+  const keep = cam.rate && cam.rate < 2 ? 4000 : 2000;   // más margen si analiza despacio
+  for (let i = tracks.length - 1; i >= 0; i--) if (now - tracks[i].seen > keep) tracks.splice(i, 1);
 }
 
 function drawOverlay(now) {
@@ -661,7 +668,7 @@ function drawOverlay(now) {
   cx.font = "600 15px Barlow, sans-serif";
   cx.textBaseline = "top";
   for (const t of tracks) {
-    if (now - t.seen > 400) continue;
+    if (now - t.seen > 600) continue;
     const [x, y, w, h] = t.box;
     cx.lineWidth = 3;
     cx.setLineDash(t.counted ? [] : [6, 5]);
@@ -681,8 +688,8 @@ function drawOverlay(now) {
 /* Copia al lienzo de trabajo justo la parte del vídeo que se ve en pantalla. */
 function grabFrame(v) {
   const wrap = $("camwrap");
-  const aspect = wrap.clientWidth / wrap.clientHeight || 1.6;
-  const W = 480, H = Math.round(W / aspect);
+  const aspect = (wrap.clientWidth && wrap.clientHeight) ? wrap.clientWidth / wrap.clientHeight : 4 / 3;
+  const W = 480, H = Math.max(120, Math.round(W / aspect));
   if (work.width !== W || work.height !== H) { work.width = W; work.height = H; }
   let sw = v.videoWidth, sh = v.videoHeight, sx = 0, sy = 0;
   if (sw / sh > aspect) { sw = sh * aspect; sx = (v.videoWidth - sw) / 2; }
@@ -690,92 +697,113 @@ function grabFrame(v) {
   wctx.drawImage(v, sx, sy, sw, sh, 0, 0, W, H);
 }
 
-async function camLoop() {
-  if (!cam.on) return;
+async function camLoop(run) {
+  if (!cam.on || run !== cam.run) return;
   const v = $("video");
   try {
+    if (v.paused) { try { await v.play(); } catch (e) {} }
     if (v.videoWidth) {
       grabFrame(v);
       const minArea = work.width * work.height * 0.004;
       const raw = await cam.model.detect(work, 20, 0.3);
       const dets = raw.filter(d => VEHICLES[d.class] && d.bbox[2] * d.bbox[3] >= minArea);
-      if (!cam.on) return;
+      if (!cam.on || run !== cam.run) return;
       const now = performance.now();
       if (now - cam.tLog > 3000) {
         cam.tLog = now;
-        const p = wctx.getImageData(work.width >> 1, work.height >> 1, 1, 1).data;
-        dlog("bucle " + cam.rate + "/s video " + v.videoWidth + "x" + v.videoHeight + " lienzo " + work.width + "x" + work.height +
-          " px " + p[0] + "," + p[1] + "," + p[2] + " ve: " +
+        dlog("bucle " + cam.rate + "/s video " + v.videoWidth + "x" + v.videoHeight + " ve: " +
           (raw.slice(0, 4).map(d => d.class + " " + d.score.toFixed(2)).join(", ") || "nada") +
-          " | coches " + dets.length + " seguidos " + tracks.length + " total " + total());
+          " | coches " + dets.length + " total " + total());
       }
       updateTracks(dets, now);
       drawOverlay(now);
       cam.fails = 0;
       cam.n++;
-      if (now - cam.t0 >= 1000) { cam.rate = Math.round(cam.n * 1000 / (now - cam.t0)); cam.n = 0; cam.t0 = now; }
-      cam.status = "Cámara " + v.videoWidth + "×" + v.videoHeight + " · " + cam.rate + " análisis/s · coches a la vista: " +
-        dets.length + " · v" + VERSION;
+      if (now - cam.t0 >= 1000) { cam.rate = Math.round(cam.n * 10000 / (now - cam.t0)) / 10; cam.n = 0; cam.t0 = now; }
+      cam.status = "Cámara encendida · coches a la vista: " + dets.length + " · v" + VERSION;
     } else {
-      cam.status = "La cámara está abierta pero aún no da imagen · v" + VERSION;
+      cam.status = "Esperando la imagen de la cámara… · v" + VERSION;
     }
     if (!hintTimer) defaultHint();
   } catch (e) {
-    cam.err = String((e && (e.message || e.name)) || e).slice(0, 90);
-    dlog("fallo en bucle " + errText(e));
-    if (++cam.fails >= 5) { camStop("La detección ha fallado: " + cam.err + " · v" + VERSION); return; }
+    dlog("fallo en bucle " + errText(e), true);
+    if (++cam.fails >= 8) { camStop("La detección ha fallado: " + errText(e) + " · v" + VERSION); return; }
   }
-  if (cam.on) setTimeout(camLoop, 40);
+  if (cam.on && run === cam.run) setTimeout(() => camLoop(run), 40);
 }
 
-async function camStart() {
-  const btn = $("cam");
-  btn.disabled = true;
-  dlog("pulsado Encender cámara; tf " + !!window.tf + " cocoSsd " + !!window.cocoSsd +
-    " mediaDevices " + !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia));
+function setFlag(on) {
+  try { on ? sessionStorage.setItem(CAM_FLAG, String(Date.now())) : sessionStorage.removeItem(CAM_FLAG); } catch (e) {}
+}
+function wantsCam() {
   try {
-    hold("Cargando el detector de coches. La primera vez tarda un poco. · v" + VERSION);
+    const t = Number(sessionStorage.getItem(CAM_FLAG));
+    sessionStorage.removeItem(CAM_FLAG);
+    return t && Date.now() - t < 90000;
+  } catch (e) { return false; }
+}
+
+async function openCamera() {
+  const md = navigator.mediaDevices;
+  if (!md || !md.getUserMedia) throw Object.assign(new Error("este navegador no da acceso a la cámara"), { name: "NotFoundError" });
+  try {
+    return await md.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false });
+  } catch (e) {
+    if (e && e.name === "NotAllowedError") throw e;
+    dlog("reintento cámara sin opciones: " + errText(e));
+    return md.getUserMedia({ video: true, audio: false });
+  }
+}
+
+/* auto = arranque tras la recarga que hace la página al conceder el permiso de cámara */
+async function camStart(auto) {
+  const btn = $("cam");
+  const run = ++cam.run;
+  btn.disabled = true;
+  dlog("encender cámara" + (auto ? " (automático)" : ""));
+  let stream;
+  try {
+    if (!auto) setFlag(true);
+    stream = await openCamera();
+    setFlag(false);
+  } catch (e) {
+    btn.disabled = false;
+    dlog("fallo cámara " + errText(e), !auto);
+    if (auto) { setFlag(false); return; }
+    if (!(e && e.name === "NotAllowedError")) setFlag(false);
+    flash("No se pudo abrir la cámara. Si acabas de dar permiso, pulsa otra vez Encender cámara. Si no se abre, usa Contar con una foto. · v" + VERSION, 20000);
+    return;
+  }
+  if (run !== cam.run) { stream.getTracks().forEach(t => t.stop()); return; }
+  cam.stream = stream;
+  const v = $("video");
+  v.muted = true; v.setAttribute("playsinline", ""); v.setAttribute("autoplay", "");
+  v.srcObject = stream;
+  cam.on = true; cam.fails = 0; tracks.length = 0;
+  cam.status = "Cámara encendida. Preparando el detector de coches… · v" + VERSION;
+  cam.n = 0; cam.rate = 0; cam.t0 = performance.now(); cam.tLog = 0;
+  $("camwrap").hidden = false;
+  btn.textContent = "Parar cámara";
+  btn.classList.add("on");
+  btn.disabled = false;
+  try { await v.play(); } catch (e) { dlog("fallo play " + errText(e)); }
+  dlog("cámara abierta, vídeo " + v.videoWidth + "x" + v.videoHeight);
+  if (!cam.model) {
     try { cam.model = await loadModel(); }
     catch (e) {
-      dlog("fallo al cargar modelo " + errText(e));
-      flash("No se pudo cargar el detector de coches: " + String((e && (e.message || e.name)) || e).slice(0, 90) + " · v" + VERSION, 20000);
+      dlog("fallo al cargar modelo " + errText(e), true);
+      if (run === cam.run) camStop("No se pudo cargar el detector de coches: " + errText(e) + " · v" + VERSION);
       return;
     }
-    let stream;
-    try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("no-camera");
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false
-      });
-    } catch (e) {
-      dlog("fallo getUserMedia " + errText(e));
-      $("photo").hidden = false;
-      flash("No se pudo abrir la cámara (" + ((e && e.name) || "error") + "). Si acabas de dar permiso, toca otra vez; si no, aquí no está disponible y puedes contar con una foto. · v" + VERSION, 20000);
-      return;
-    }
-    cam.stream = stream;
-    const v = $("video");
-    v.srcObject = stream;
-    try { await v.play(); } catch (e) {}
-    cam.on = true; cam.fails = 0; tracks.length = 0;
-    cam.status = ""; cam.n = 0; cam.rate = 0; cam.t0 = performance.now();
-    $("camwrap").hidden = false;
-    try { await v.play(); } catch (e) { dlog("fallo play " + errText(e)); }
-    cam.tLog = 0;
-    const st = stream.getVideoTracks()[0], set = st && st.getSettings ? st.getSettings() : {};
-    dlog("cámara abierta " + (set.width || "?") + "x" + (set.height || "?") + " " + (set.facingMode || "") +
-      " video " + v.videoWidth + "x" + v.videoHeight + " pausado " + v.paused + " estado " + v.readyState);
-    btn.textContent = "Parar cámara";
-    btn.classList.add("on");
-    release();
-    camLoop();
-  } finally {
-    btn.disabled = false;
   }
+  if (!cam.on || run !== cam.run) return;
+  release();
+  camLoop(run);
 }
 
 function camStop(msg) {
-  cam.on = false;
+  cam.on = false; cam.run++;
+  setFlag(false);
   if (cam.stream) cam.stream.getTracks().forEach(t => t.stop());
   cam.stream = null;
   tracks.length = 0;
@@ -783,7 +811,8 @@ function camStop(msg) {
   $("camwrap").hidden = true;
   $("cam").textContent = "Encender cámara";
   $("cam").classList.remove("on");
-  if (msg) flash(msg, 7000); else release();
+  $("cam").disabled = false;
+  if (msg) flash(msg, 20000); else release();
 }
 
 /* ---------- Foto (cuando no hay cámara en directo) ---------- */
@@ -836,7 +865,7 @@ function start(data) {
   $("undo").addEventListener("click", undo);
   $("copy").addEventListener("click", copy);
   $("reset").addEventListener("click", reset);
-  $("cam").addEventListener("click", () => cam.on ? camStop() : camStart());
+  $("cam").addEventListener("click", () => cam.on ? camStop() : camStart(false));
   addEventListener("pagehide", () => { if (cam.on) camStop(); });
   document.addEventListener("visibilitychange", () => { if (document.hidden && cam.on) camStop(); });
   $("photo").addEventListener("click", () => $("file").click());
@@ -847,8 +876,9 @@ function start(data) {
   });
   render();
   save();
-  dlog("página abierta v" + VERSION + " ventana " + innerWidth + "x" + innerHeight +
-    " enmarcada " + (window.top !== window) + " total " + total());
+  dlog("página abierta v" + VERSION + " ventana " + innerWidth + "x" + innerHeight + " enmarcada " + (window.top !== window));
+  /* Al conceder el permiso de cámara la página se recarga: se vuelve a encender sola. */
+  if (wantsCam()) camStart(true);
 }
 
 const hot = window.claude && window.claude.hot;
