@@ -256,7 +256,7 @@ h1 {
 <div class="app">
   <header class="head">
     <div class="head-row">
-      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v10</span></h1>
+      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v11</span></h1>
       <div class="total" aria-live="polite"><span id="total">0</span><small id="total-label">coches</small></div>
     </div>
     <div class="bar" id="bar" role="img" aria-label="Reparto por colores"></div>
@@ -466,7 +466,7 @@ function reset() {
 
 /* ---------- Detección en el dispositivo ---------- */
 /* El modelo COCO-SSD encuentra los coches en la imagen; el color sale de los píxeles de la carrocería. */
-const VERSION = 10;
+const VERSION = 11;
 const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
 const LIBS = [
   ["tf", ["https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
@@ -788,29 +788,45 @@ function gateReset() {
   gate.bg = null; gate.frames = 0; gate.active = false; gate.wait = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
 }
 
-/* Decide qué coches han pasado en un paso: normalmente uno; dos si cruzan juntos dos colores vivos distintos. */
+/* Colores vecinos: se suman al decidir si algo es "de un solo color", porque un mismo coche
+   da tonos cercanos según la luz. */
+const NEAR = {
+  rojo: ["naranja", "marron"], naranja: ["rojo", "amarillo", "marron"], amarillo: ["naranja", "marron"],
+  marron: ["rojo", "naranja", "amarillo"], verde: [], azul: [], otro: [],
+  negro: ["gris"], gris: ["negro", "plata"], plata: ["gris", "blanco"], blanco: ["plata"]
+};
+const FAST_MS = 600;            // tiempo máximo dentro de la franja para que cuente como rápido
+
+/* Decide qué ha pasado por la franja. Solo cuenta lo que es de un color:
+   normalmente una cosa; dos si cruzan juntas dos de colores vivos distintos. */
 function gateColors(votes) {
   let totalV = 0, chroma = 0;
   for (const c in votes) { totalV += votes[c]; if (CHROMA[c]) chroma += votes[c]; }
   if (!totalV) return [];
   const sorted = Object.keys(votes).sort((a, b) => votes[b] - votes[a]);
-  if (chroma / totalV >= 0.25) {
-    const ch = sorted.filter(c => CHROMA[c]);
-    const res = [ch[0]];
-    const NEAR = { rojo: "naranja marron", naranja: "rojo amarillo marron", amarillo: "naranja marron verde", marron: "rojo naranja amarillo", verde: "amarillo", azul: "otro", otro: "azul rojo" };
-    if (ch[1] && votes[ch[1]] >= 0.3 * totalV && votes[ch[1]] >= 0.6 * votes[ch[0]] && !NEAR[ch[0]].includes(ch[1])) res.push(ch[1]);
-    return res;
+  const family = c => votes[c] + NEAR[c].reduce((n, k) => n + (votes[k] || 0), 0);
+  if (chroma / totalV >= 0.35) {
+    const ch = sorted.filter(c => CHROMA[c]), top = ch[0], second = ch[1];
+    if (ch[2] && votes[ch[2]] >= 0.2 * chroma && !NEAR[top].includes(ch[2]) && !NEAR[second].includes(ch[2])) return [];   // tres colores: no es de un color
+    if (second && !NEAR[top].includes(second) && votes[second] >= 0.3 * totalV && votes[second] >= 0.6 * votes[top]) return [top, second];
+    return family(top) / chroma >= 0.6 ? [top] : [];
   }
-  return [sorted.filter(c => !CHROMA[c])[0] || sorted[0]];
+  const top = sorted.filter(c => !CHROMA[c])[0];
+  return top && family(top) / totalV >= 0.6 ? [top] : [];
 }
 
-function gateFinish(now) {
+function gateFinish(now, forced) {
   const dur = gate.last - gate.start;
   if (gate.n >= 2) {
-    const cols = gateColors(gate.votes);
-    for (const c of cols) add(c);
-    if (cols.length) flash("Paso contado: " + cols.map(c => NAME[c]).join(" y ") + ".", 1500);
-    dlog("paso " + cols.join("+") + " " + Math.round(dur) + "ms pico " + gate.peak);
+    if (forced || dur > FAST_MS) {
+      flash("Paso lento: no se cuenta.", 1500);
+      dlog("paso lento " + Math.round(dur) + "ms");
+    } else {
+      const cols = gateColors(gate.votes);
+      for (const c of cols) add(c);
+      flash(cols.length ? "Paso contado: " + cols.map(c => NAME[c]).join(" y ") + "." : "Varios colores: no se cuenta.", 1500);
+      dlog("paso " + (cols.join("+") || "varios colores") + " " + Math.round(dur) + "ms pico " + gate.peak);
+    }
   }
   gate.active = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
 }
@@ -868,11 +884,11 @@ function gateTick(v, now) {
     } else if (zone >= off) {
       gate.last = now; gate.n++; gate.peak = Math.max(gate.peak, zone);
       for (const c in fv) gate.votes[c] = (gate.votes[c] || 0) + fv[c];
-      if (now - gate.start > 2500) { gateFinish(now); gate.wait = true; gate.clearAt = now; }   // algo parado en la franja
+      if (now - gate.start > 2500) { gateFinish(now, true); gate.wait = true; gate.clearAt = now; }   // algo parado en la franja
     } else if (now - gate.last > 160) {
       gateFinish(now);
     }
-    state = gate.active ? "Coche en la franja" : "Franja libre";
+    state = gate.active ? "Algo cruza la franja" : "Franja libre";
   }
   cam.status = "Cámara fija · " + state + " · " + gate.fps + " imágenes/s · v" + VERSION;
 
@@ -914,7 +930,7 @@ function setMode(m, user) {
   $("m-fija").setAttribute("aria-pressed", mode === "fija");
   $("m-mano").setAttribute("aria-pressed", mode === "mano");
   $("modehint").textContent = mode === "fija"
-    ? "Cámara fija: apoya el dispositivo sin moverlo. Cada coche que cruce la franja central cuenta un paso, también en cada vuelta."
+    ? "Cámara fija: apoya el dispositivo sin moverlo. Cuenta lo que cruce rápido la franja central y sea de un solo color, una vez por paso."
     : "Cámara en mano: reconoce los coches y cuenta cada uno una sola vez mientras siga a la vista.";
   if (user && cam.on) { camStop(); camStart(false); }
 }
