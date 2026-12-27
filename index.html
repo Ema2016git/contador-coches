@@ -362,7 +362,7 @@ function render(bumpId) {
 
 function defaultHint() {
   const t = total();
-  if (cam.on) { $("hint").textContent = "Cámara encendida: apunta a los coches y se cuentan solos."; return; }
+  if (cam.on) { $("hint").textContent = cam.status || "Cámara encendida: apunta a los coches y se cuentan solos."; return; }
   if (!t) { $("hint").textContent = "Enciende la cámara, apunta a los coches y se cuentan solos."; return; }
   const top = COLORS.slice().sort((a, b) => state.counts[b.id] - state.counts[a.id])[0];
   const pct = Math.round(state.counts[top.id] * 100 / t);
@@ -456,9 +456,12 @@ function loadModel() {
   if (!modelPromise) {
     modelPromise = (async () => {
       for (let i = 0; i < 100 && !(window.tf && window.cocoSsd); i++) await new Promise(r => setTimeout(r, 150));
-      if (!(window.tf && window.cocoSsd)) throw new Error("libs");
+      if (!(window.tf && window.cocoSsd)) throw new Error("no se cargaron las librerías de detección");
       await tf.ready();
-      return cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: "model/model.json" });
+      return Promise.race([
+        cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: "model/model.json" }),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("tiempo agotado descargando el modelo")), 120000))
+      ]);
     })();
     modelPromise.catch(() => { modelPromise = null; });
   }
@@ -515,7 +518,8 @@ function carColor(ctx, box) {
 
 /* ---------- Cámara en directo con seguimiento ---------- */
 /* Cada coche detectado se sigue de un fotograma al siguiente y se suma una sola vez. */
-const cam = { on: false, stream: null, model: null, fails: 0 };
+const VERSION = 4;
+const cam = { on: false, stream: null, model: null, fails: 0, status: "", n: 0, t0: 0, rate: 0, err: "" };
 const tracks = [];
 const work = document.createElement("canvas");
 const wctx = work.getContext("2d", { willReadFrequently: true });
@@ -609,17 +613,25 @@ async function camLoop() {
   try {
     if (v.videoWidth) {
       grabFrame(v);
-      const minArea = work.width * work.height * 0.008;
-      const dets = (await cam.model.detect(work, 20, 0.45))
+      const minArea = work.width * work.height * 0.004;
+      const dets = (await cam.model.detect(work, 20, 0.3))
         .filter(d => VEHICLES[d.class] && d.bbox[2] * d.bbox[3] >= minArea);
       if (!cam.on) return;
       const now = performance.now();
       updateTracks(dets, now);
       drawOverlay(now);
       cam.fails = 0;
+      cam.n++;
+      if (now - cam.t0 >= 1000) { cam.rate = Math.round(cam.n * 1000 / (now - cam.t0)); cam.n = 0; cam.t0 = now; }
+      cam.status = "Cámara " + v.videoWidth + "×" + v.videoHeight + " · " + cam.rate + " análisis/s · coches a la vista: " +
+        dets.length + " · v" + VERSION;
+    } else {
+      cam.status = "La cámara está abierta pero aún no da imagen · v" + VERSION;
     }
+    if (!hintTimer) defaultHint();
   } catch (e) {
-    if (++cam.fails >= 5) { camStop("La detección ha fallado. Prueba a encender la cámara otra vez."); return; }
+    cam.err = String((e && (e.message || e.name)) || e).slice(0, 90);
+    if (++cam.fails >= 5) { camStop("La detección ha fallado: " + cam.err + " · v" + VERSION); return; }
   }
   if (cam.on) setTimeout(camLoop, 40);
 }
@@ -628,9 +640,12 @@ async function camStart() {
   const btn = $("cam");
   btn.disabled = true;
   try {
-    hold("Cargando el detector de coches. La primera vez tarda un poco.");
+    hold("Cargando el detector de coches. La primera vez tarda un poco. · v" + VERSION);
     try { cam.model = await loadModel(); }
-    catch (e) { flash("No se pudo cargar el detector de coches. Revisa la conexión y prueba otra vez.", 8000); return; }
+    catch (e) {
+      flash("No se pudo cargar el detector de coches: " + String((e && (e.message || e.name)) || e).slice(0, 90) + " · v" + VERSION, 20000);
+      return;
+    }
     let stream;
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("no-camera");
@@ -639,7 +654,7 @@ async function camStart() {
       });
     } catch (e) {
       $("photo").hidden = false;
-      flash("No se pudo abrir la cámara. Si acabas de dar permiso, toca otra vez; si no, aquí no está disponible y puedes contar con una foto.", 9000);
+      flash("No se pudo abrir la cámara (" + ((e && e.name) || "error") + "). Si acabas de dar permiso, toca otra vez; si no, aquí no está disponible y puedes contar con una foto. · v" + VERSION, 20000);
       return;
     }
     cam.stream = stream;
@@ -647,7 +662,9 @@ async function camStart() {
     v.srcObject = stream;
     try { await v.play(); } catch (e) {}
     cam.on = true; cam.fails = 0; tracks.length = 0;
+    cam.status = ""; cam.n = 0; cam.rate = 0; cam.t0 = performance.now();
     $("camwrap").hidden = false;
+    try { await v.play(); } catch (e) {}
     btn.textContent = "Parar cámara";
     btn.classList.add("on");
     release();
