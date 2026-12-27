@@ -142,6 +142,15 @@ h1 {
 }
 .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #ff4336; }
 
+.log {
+  margin: 0; padding: 6px 8px;
+  max-height: 150px; overflow: auto;
+  border: 1px dashed var(--line); border-radius: 8px;
+  background: var(--surface); color: var(--ink);
+  font: 11px/1.35 ui-monospace, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
 /* Rejilla de colores */
 .grid {
   flex: 1;
@@ -258,6 +267,7 @@ h1 {
     <button type="button" class="photo" id="cam">Encender cámara</button>
     <button type="button" class="photo alt" id="photo" hidden>Contar con una foto</button>
     <input type="file" id="file" accept="image/*" capture="environment" hidden>
+    <pre class="log" id="log" aria-label="Registro de diagnóstico"></pre>
   </header>
 
   <main class="grid" id="grid"></main>
@@ -553,7 +563,7 @@ function carColor(ctx, box) {
 
 /* ---------- Cámara en directo con seguimiento ---------- */
 /* Cada coche detectado se sigue de un fotograma al siguiente y se suma una sola vez. */
-const VERSION = 6;
+const VERSION = 7;
 
 /* Registro de diagnóstico: los pasos de la cámara se guardan en la base de datos de la página
    para poder ver desde fuera en qué punto falla. No guarda imágenes. */
@@ -561,6 +571,8 @@ const diag = { id: "s" + Date.now(), ev: [], db: null, busy: false, dirty: false
 function dlog(msg) {
   diag.ev.push((Math.round((Date.now() - diag.t0) / 100) / 10) + "s " + String(msg).slice(0, 200));
   if (diag.ev.length > 90) diag.ev.splice(15, 1);
+  const box = document.getElementById("log");
+  if (box) { box.textContent = "REGISTRO v" + VERSION + "\n" + diag.ev.slice(-14).join("\n"); box.scrollTop = box.scrollHeight; }
   diag.dirty = true;
   dflush();
 }
@@ -571,6 +583,7 @@ async function dflush() {
     if (diag.db === null) {
       const use = window.claude && window.claude.use;
       diag.db = (use ? await use("db") : null) || false;
+      diag.ev.push("claude " + !!window.claude + " use " + !!use + " db " + !!diag.db);
     }
     if (diag.db) {
       diag.dirty = false;
