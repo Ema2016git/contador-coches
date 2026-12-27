@@ -236,7 +236,6 @@ h1 {
 .actions button:disabled { opacity: .4; cursor: default; }
 #reset.armed { background: var(--danger); color: var(--surface); border-color: transparent; }
 
-@media (min-width: 480px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (prefers-reduced-motion: reduce) {
   .bump { animation: none; }
   .add, .bar span { transition: none; }
@@ -256,7 +255,7 @@ h1 {
 <div class="app">
   <header class="head">
     <div class="head-row">
-      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v12</span></h1>
+      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v13</span></h1>
       <div class="total" aria-live="polite"><span id="total">0</span><small id="total-label">coches</small></div>
     </div>
     <div class="bar" id="bar" role="img" aria-label="Reparto por colores"></div>
@@ -300,6 +299,9 @@ const COLORS = [
   { id: "marron",   name: "Marrón",   hex: "#6e4a2e" },
   { id: "otro",     name: "Otro",     hex: "#9aa0a7" }
 ];
+/* Colores que se cuentan y se muestran. La paleta completa sigue sirviendo para reconocer los demás y descartarlos. */
+const SHOWN_IDS = ["rojo", "verde"];
+const SHOWN = COLORS.filter(c => SHOWN_IDS.includes(c.id));
 const NAME = Object.fromEntries(COLORS.map(c => [c.id, c.name.toLowerCase()]));
 const KEY = "contador-coches-v1";
 const $ = id => document.getElementById(id);
@@ -327,7 +329,7 @@ function load() {
 /* ---------- Interfaz ---------- */
 function build() {
   const grid = $("grid");
-  for (const c of COLORS) {
+  for (const c of SHOWN) {
     const tile = document.createElement("div");
     tile.className = "tile" + (c.id === "otro" ? " otro" : "");
     tile.style.setProperty("--c", c.hex);
@@ -350,13 +352,13 @@ function build() {
   }
 }
 
-function total() { return COLORS.reduce((t, c) => t + state.counts[c.id], 0); }
+function total() { return SHOWN.reduce((t, c) => t + state.counts[c.id], 0); }
 
 function render(bumpId) {
   const t = total();
   $("total").textContent = t;
   $("total-label").textContent = t === 1 ? "coche" : "coches";
-  for (const c of COLORS) {
+  for (const c of SHOWN) {
     const n = state.counts[c.id], e = els[c.id];
     e.num.textContent = n;
     e.num.classList.toggle("zero", n === 0);
@@ -368,7 +370,7 @@ function render(bumpId) {
   $("undo").disabled = state.log.length === 0;
   $("copy").disabled = t === 0;
   $("reset").disabled = t === 0;
-  if (bumpId) {
+  if (bumpId && els[bumpId]) {
     const el = els[bumpId].num;
     el.classList.remove("bump");
     void el.offsetWidth;
@@ -380,8 +382,8 @@ function render(bumpId) {
 function defaultHint() {
   const t = total();
   if (cam.on) { $("hint").textContent = cam.status || "Cámara encendida: apunta a los coches y se cuentan solos."; return; }
-  if (!t) { $("hint").textContent = "Enciende la cámara y los coches se cuentan solos."; return; }
-  const top = COLORS.slice().sort((a, b) => state.counts[b.id] - state.counts[a.id])[0];
+  if (!t) { $("hint").textContent = "Enciende la cámara y los coches rojos y verdes se cuentan solos."; return; }
+  const top = SHOWN.slice().sort((a, b) => state.counts[b.id] - state.counts[a.id])[0];
   const pct = Math.round(state.counts[top.id] * 100 / t);
   $("hint").textContent = "El más visto: " + NAME[top.id] + ", " + pct + " % del total.";
 }
@@ -431,7 +433,7 @@ function undo() {
 
 function summary() {
   const t = total();
-  const lines = COLORS.filter(c => state.counts[c.id])
+  const lines = SHOWN.filter(c => state.counts[c.id])
     .sort((a, b) => state.counts[b.id] - state.counts[a.id])
     .map(c => c.name + ": " + state.counts[c.id] + " (" + Math.round(state.counts[c.id] * 100 / t) + " %)");
   return "Coches por color\n" + lines.join("\n") + "\nTotal: " + t;
@@ -466,7 +468,7 @@ function reset() {
 
 /* ---------- Detección en el dispositivo ---------- */
 /* El modelo COCO-SSD encuentra los coches en la imagen; el color sale de los píxeles de la carrocería. */
-const VERSION = 12;
+const VERSION = 13;
 const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
 const LIBS = [
   ["tf", ["https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
@@ -781,36 +783,40 @@ async function camLoop(run) {
 const MODE_KEY = "contador-coches-modo";
 let mode = "fija";
 const gate = { cv: document.createElement("canvas"), cx: null, bg: null, frames: 0, active: false, wait: false,
-               start: 0, last: 0, n: 0, peak: 0, votes: {}, clearAt: 0, fps: 0, fn: 0, ft: 0 };
+               start: 0, last: 0, n: 0, peak: 0, votes: {}, done: {}, streak: {}, clearAt: 0, fps: 0, fn: 0, ft: 0 };
 gate.cx = gate.cv.getContext("2d", { willReadFrequently: true });
 const ZONE = [0.36, 0.64];      // la franja ocupa el centro de la imagen, de lado a lado
 
 function gateReset() {
   gate.bg = null; gate.frames = 0; gate.active = false; gate.wait = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
+  gate.done = {}; gate.streak = {};
 }
 
 /* Solo se cuentan estos colores. Lo que se mueva y sea de otro color se ignora. */
-const ONLY = ["rojo", "verde"];
+const ONLY = SHOWN_IDS;
 
-/* Decide qué ha pasado por la franja: un coche por cada color permitido que ocupe
-   una parte clara de lo que se ha movido (las ruedas y sombras oscuras no estorban). */
-function gateColors(votes) {
-  let totalV = 0;
-  for (const c in votes) totalV += votes[c];
-  if (!totalV) return [];
-  return ONLY.filter(c => (votes[c] || 0) >= 0.25 * totalV);
+/* Conteo al instante: en cuanto un color permitido ocupa una parte clara de lo que se mueve en la franja
+   durante dos imágenes seguidas, se suma. Cada color se cuenta una sola vez por paso. */
+function gateInstant(fv, zone, on, now) {
+  for (const c of ONLY) {
+    const n = fv[c] || 0;
+    gate.streak[c] = (n >= 0.25 * zone && n >= on * 0.5) ? (gate.streak[c] || 0) + 1 : 0;
+    if (gate.streak[c] >= 2 && !gate.done[c]) {
+      gate.done[c] = 1;
+      add(c);
+      flash("Coche " + NAME[c] + " contado.", 1200);
+      dlog("contado " + c + " a los " + Math.round(now - gate.start) + "ms de entrar");
+    }
+  }
 }
 
-/* Da igual que pase rápido o lento: si se mueve por la franja y es rojo o verde, es un coche. */
+/* Fin del paso: ya no se cuenta nada aquí, solo se deja la franja lista para el siguiente. */
 function gateFinish(now) {
-  const dur = gate.last - gate.start;
-  if (gate.n >= 2) {
-    const cols = gateColors(gate.votes);
-    for (const c of cols) add(c);
-    flash(cols.length ? "Coche contado: " + cols.map(c => NAME[c]).join(" y ") + "." : "No es rojo ni verde: no se cuenta.", 1500);
-    dlog("paso " + (cols.join("+") || "otro color") + " " + Math.round(dur) + "ms pico " + gate.peak);
+  if (gate.n >= 2 && !Object.keys(gate.done).length) {
+    flash("No es rojo ni verde: no se cuenta.", 1200);
+    dlog("paso de otro color " + Math.round(gate.last - gate.start) + "ms");
   }
-  gate.active = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
+  gate.active = false; gate.votes = {}; gate.n = 0; gate.peak = 0; gate.done = {}; gate.streak = {};
 }
 
 function gateTick(v, now) {
@@ -856,16 +862,17 @@ function gateTick(v, now) {
   if (gate.frames < 15) { state = "Calibrando: no muevas el dispositivo"; }
   else if (all > N * 0.35) {
     /* Se ha movido la cámara o ha cambiado la luz: se aprende el fondo de nuevo. */
-    gate.bg = null; gate.active = false; gate.wait = false; gate.votes = {}; gate.n = 0;
+    gate.bg = null; gate.active = false; gate.wait = false; gate.votes = {}; gate.n = 0; gate.done = {}; gate.streak = {};
     state = "Imagen en movimiento: deja el dispositivo quieto";
   } else {
     if (gate.wait) {
       if (zone >= off) gate.clearAt = now; else if (now - gate.clearAt > 300) gate.wait = false;
     } else if (!gate.active) {
-      if (zone >= on) { gate.active = true; gate.start = gate.last = now; gate.n = 1; gate.peak = zone; gate.votes = fv; }
+      if (zone >= on) { gate.active = true; gate.start = gate.last = now; gate.n = 1; gate.peak = zone; gate.votes = fv; gate.done = {}; gate.streak = {}; gateInstant(fv, zone, on, now); }
     } else if (zone >= off) {
       gate.last = now; gate.n++; gate.peak = Math.max(gate.peak, zone);
       for (const c in fv) gate.votes[c] = (gate.votes[c] || 0) + fv[c];
+      gateInstant(fv, zone, on, now);
       if (now - gate.start > 2500) { gateFinish(now); gate.wait = true; gate.clearAt = now; }   // algo parado en la franja
     } else if (now - gate.last > 160) {
       gateFinish(now);
@@ -912,7 +919,7 @@ function setMode(m, user) {
   $("m-fija").setAttribute("aria-pressed", mode === "fija");
   $("m-mano").setAttribute("aria-pressed", mode === "mano");
   $("modehint").textContent = mode === "fija"
-    ? "Cámara fija: apoya el dispositivo sin moverlo. Cuenta todo lo rojo o verde que se mueva por la franja central, rápido o lento, una vez por paso."
+    ? "Cámara fija: apoya el dispositivo sin moverlo. Lo rojo o verde que se mueva por la franja central se cuenta al instante, una vez por paso."
     : "Cámara en mano: reconoce los coches y cuenta solo los rojos y los verdes, cada uno una vez mientras siga a la vista.";
   if (user && cam.on) { camStop(); camStart(false); }
 }
