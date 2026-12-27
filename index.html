@@ -127,6 +127,9 @@ h1 {
 .photo:disabled { opacity: .6; cursor: progress; }
 .photo.alt { min-height: 44px; font-size: 16px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); }
 .photo.on { background: var(--ink); color: var(--bg); }
+.modes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.mode { min-height: 42px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); font-weight: 600; font-size: 15px; }
+.mode.sel { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .cam { position: relative; aspect-ratio: 4 / 3; max-height: 46vh; min-height: 200px; border-radius: 10px; overflow: hidden; background: #000; }
 .cam[hidden] { display: none; }
 .cam video, .cam canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
@@ -253,7 +256,7 @@ h1 {
 <div class="app">
   <header class="head">
     <div class="head-row">
-      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v9</span></h1>
+      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v10</span></h1>
       <div class="total" aria-live="polite"><span id="total">0</span><small id="total-label">coches</small></div>
     </div>
     <div class="bar" id="bar" role="img" aria-label="Reparto por colores"></div>
@@ -264,6 +267,11 @@ h1 {
       <span class="live">Contando</span>
     </div>
     <button type="button" class="photo" id="cam">Encender cámara</button>
+    <div class="modes" role="group" aria-label="Modo de conteo">
+      <button type="button" class="mode" id="m-fija">Cámara fija</button>
+      <button type="button" class="mode" id="m-mano">Cámara en mano</button>
+    </div>
+    <p class="hint" id="modehint"></p>
     <button type="button" class="photo alt" id="photo">Contar con una foto</button>
     <input type="file" id="file" accept="image/*" capture="environment" hidden>
     <pre class="log" id="log" aria-label="Registro de diagnóstico" hidden></pre>
@@ -372,7 +380,7 @@ function render(bumpId) {
 function defaultHint() {
   const t = total();
   if (cam.on) { $("hint").textContent = cam.status || "Cámara encendida: apunta a los coches y se cuentan solos."; return; }
-  if (!t) { $("hint").textContent = "Enciende la cámara, apunta a los coches y se cuentan solos."; return; }
+  if (!t) { $("hint").textContent = "Enciende la cámara y los coches se cuentan solos."; return; }
   const top = COLORS.slice().sort((a, b) => state.counts[b.id] - state.counts[a.id])[0];
   const pct = Math.round(state.counts[top.id] * 100 / t);
   $("hint").textContent = "El más visto: " + NAME[top.id] + ", " + pct + " % del total.";
@@ -458,7 +466,7 @@ function reset() {
 
 /* ---------- Detección en el dispositivo ---------- */
 /* El modelo COCO-SSD encuentra los coches en la imagen; el color sale de los píxeles de la carrocería. */
-const VERSION = 9;
+const VERSION = 10;
 const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
 const LIBS = [
   ["tf", ["https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
@@ -765,6 +773,152 @@ async function camLoop(run) {
   if (cam.on && run === cam.run) setTimeout(() => camLoop(run), 0);
 }
 
+/* ---------- Modo cámara fija: franja de paso ---------- */
+/* Con el dispositivo quieto, se compara cada imagen con el fondo. Todo lo que se mueve y cruza
+   la franja central cuenta como un paso, y su color sale de los píxeles que se han movido.
+   No usa el detector, así que es rápido y sirve para coches pequeños, de juguete o muy veloces. */
+const MODE_KEY = "contador-coches-modo";
+let mode = "fija";
+const gate = { cv: document.createElement("canvas"), cx: null, bg: null, frames: 0, active: false, wait: false,
+               start: 0, last: 0, n: 0, peak: 0, votes: {}, clearAt: 0, fps: 0, fn: 0, ft: 0 };
+gate.cx = gate.cv.getContext("2d", { willReadFrequently: true });
+const ZONE = [0.36, 0.64];      // la franja ocupa el centro de la imagen, de lado a lado
+
+function gateReset() {
+  gate.bg = null; gate.frames = 0; gate.active = false; gate.wait = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
+}
+
+/* Decide qué coches han pasado en un paso: normalmente uno; dos si cruzan juntos dos colores vivos distintos. */
+function gateColors(votes) {
+  let totalV = 0, chroma = 0;
+  for (const c in votes) { totalV += votes[c]; if (CHROMA[c]) chroma += votes[c]; }
+  if (!totalV) return [];
+  const sorted = Object.keys(votes).sort((a, b) => votes[b] - votes[a]);
+  if (chroma / totalV >= 0.25) {
+    const ch = sorted.filter(c => CHROMA[c]);
+    const res = [ch[0]];
+    const NEAR = { rojo: "naranja marron", naranja: "rojo amarillo marron", amarillo: "naranja marron verde", marron: "rojo naranja amarillo", verde: "amarillo", azul: "otro", otro: "azul rojo" };
+    if (ch[1] && votes[ch[1]] >= 0.3 * totalV && votes[ch[1]] >= 0.6 * votes[ch[0]] && !NEAR[ch[0]].includes(ch[1])) res.push(ch[1]);
+    return res;
+  }
+  return [sorted.filter(c => !CHROMA[c])[0] || sorted[0]];
+}
+
+function gateFinish(now) {
+  const dur = gate.last - gate.start;
+  if (gate.n >= 2) {
+    const cols = gateColors(gate.votes);
+    for (const c of cols) add(c);
+    if (cols.length) flash("Paso contado: " + cols.map(c => NAME[c]).join(" y ") + ".", 1500);
+    dlog("paso " + cols.join("+") + " " + Math.round(dur) + "ms pico " + gate.peak);
+  }
+  gate.active = false; gate.votes = {}; gate.n = 0; gate.peak = 0;
+}
+
+function gateTick(v, now) {
+  const wrap = $("camwrap");
+  const aspect = (wrap.clientWidth && wrap.clientHeight) ? wrap.clientWidth / wrap.clientHeight : 4 / 3;
+  const W = 160, H = Math.max(60, Math.round(W / aspect));
+  const cv = gate.cv, cx = gate.cx;
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; gate.bg = null; }
+  let sw = v.videoWidth, sh = v.videoHeight, sx = 0, sy = 0;
+  if (sw / sh > aspect) { sw = sh * aspect; sx = (v.videoWidth - sw) / 2; }
+  else { sh = sw / aspect; sy = (v.videoHeight - sh) / 2; }
+  cx.drawImage(v, sx, sy, sw, sh, 0, 0, W, H);
+  const d = cx.getImageData(0, 0, W, H).data, N = W * H;
+  if (!gate.bg) { gate.bg = new Float32Array(N * 3); for (let i = 0, j = 0; i < N; i++, j += 3) { gate.bg[j] = d[i * 4]; gate.bg[j + 1] = d[i * 4 + 1]; gate.bg[j + 2] = d[i * 4 + 2]; } gate.frames = 0; }
+  const bg = gate.bg, x0 = Math.floor(W * ZONE[0]), x1 = Math.ceil(W * ZONE[1]);
+  const alpha = gate.frames < 15 ? 0.3 : 0.03;
+  let all = 0, zone = 0;
+  const fv = {};
+  for (let y = 0, i = 0, j = 0; y < H; y++) {
+    for (let x = 0; x < W; x++, i += 4, j += 3) {
+      const r = d[i], g = d[i + 1], b = d[i + 2], br = bg[j], bgn = bg[j + 1], bb = bg[j + 2];
+      const diff = Math.abs(r - br) + Math.abs(g - bgn) + Math.abs(b - bb);
+      let fg = false;
+      if (diff > 55) {
+        /* Una sombra oscurece el fondo sin cambiarle el color: no cuenta como coche. */
+        const k1 = r / (br + 1), k2 = g / (bgn + 1), k3 = b / (bb + 1);
+        const km = (k1 + k2 + k3) / 3, kd = Math.max(k1, k2, k3) - Math.min(k1, k2, k3);
+        if (!(km > 0.5 && km < 0.98 && kd < 0.12)) {
+          all++; fg = true;
+          if (x >= x0 && x < x1) { zone++; const c = pixelColor(r, g, b); fv[c] = (fv[c] || 0) + 1; }
+        }
+      }
+      /* Lo que se mueve casi no se mezcla con el fondo, para que no deje rastro al irse. */
+      const al = fg && gate.frames >= 15 ? alpha * 0.1 : alpha;
+      bg[j] = br + (r - br) * al; bg[j + 1] = bgn + (g - bgn) * al; bg[j + 2] = bb + (b - bb) * al;
+    }
+  }
+  gate.frames++;
+  gate.fn++;
+  if (now - gate.ft >= 1000) { gate.fps = Math.round(gate.fn * 1000 / (now - gate.ft)); gate.fn = 0; gate.ft = now; }
+  const zonePx = (x1 - x0) * H, on = Math.max(10, zonePx * 0.006), off = on * 0.35;
+  let state;
+  if (gate.frames < 15) { state = "Calibrando: no muevas el dispositivo"; }
+  else if (all > N * 0.35) {
+    /* Se ha movido la cámara o ha cambiado la luz: se aprende el fondo de nuevo. */
+    gate.bg = null; gate.active = false; gate.wait = false; gate.votes = {}; gate.n = 0;
+    state = "Imagen en movimiento: deja el dispositivo quieto";
+  } else {
+    if (gate.wait) {
+      if (zone >= off) gate.clearAt = now; else if (now - gate.clearAt > 300) gate.wait = false;
+    } else if (!gate.active) {
+      if (zone >= on) { gate.active = true; gate.start = gate.last = now; gate.n = 1; gate.peak = zone; gate.votes = fv; }
+    } else if (zone >= off) {
+      gate.last = now; gate.n++; gate.peak = Math.max(gate.peak, zone);
+      for (const c in fv) gate.votes[c] = (gate.votes[c] || 0) + fv[c];
+      if (now - gate.start > 2500) { gateFinish(now); gate.wait = true; gate.clearAt = now; }   // algo parado en la franja
+    } else if (now - gate.last > 160) {
+      gateFinish(now);
+    }
+    state = gate.active ? "Coche en la franja" : "Franja libre";
+  }
+  cam.status = "Cámara fija · " + state + " · " + gate.fps + " imágenes/s · v" + VERSION;
+
+  const ov = $("overlay"), ox = ov.getContext("2d");
+  if (ov.width !== 480 || ov.height !== H * 3) { ov.width = 480; ov.height = H * 3; }
+  ox.clearRect(0, 0, ov.width, ov.height);
+  const a = ov.width * ZONE[0], bq = ov.width * ZONE[1];
+  ox.fillStyle = gate.active ? "rgba(242,195,24,.35)" : "rgba(242,195,24,.10)";
+  ox.fillRect(a, 0, bq - a, ov.height);
+  ox.strokeStyle = "#f2c318"; ox.lineWidth = 3;
+  ox.beginPath(); ox.moveTo(a, 0); ox.lineTo(a, ov.height); ox.moveTo(bq, 0); ox.lineTo(bq, ov.height); ox.stroke();
+  ox.font = "600 14px Barlow, sans-serif"; ox.textBaseline = "bottom"; ox.textAlign = "center";
+  ox.fillStyle = "#f2c318";
+  ox.fillText("FRANJA DE PASO", (a + bq) / 2, ov.height - 6);
+  ox.textAlign = "start";
+}
+
+function gateLoop(run) {
+  if (!cam.on || run !== cam.run) return;
+  const v = $("video");
+  try {
+    if (v.paused) v.play().catch(() => {});
+    if (v.videoWidth) gateTick(v, performance.now());
+    else cam.status = "Esperando la imagen de la cámara… · v" + VERSION;
+    if (!hintTimer) defaultHint();
+    cam.fails = 0;
+  } catch (e) {
+    dlog("fallo en franja " + errText(e), true);
+    if (++cam.fails >= 8) { camStop("El conteo ha fallado: " + errText(e) + " · v" + VERSION); return; }
+  }
+  (window.requestAnimationFrame || (f => setTimeout(f, 16)))(() => gateLoop(run));
+}
+
+function setMode(m, user) {
+  mode = m === "mano" ? "mano" : "fija";
+  try { localStorage.setItem(MODE_KEY, mode); } catch (e) {}
+  $("m-fija").classList.toggle("sel", mode === "fija");
+  $("m-mano").classList.toggle("sel", mode === "mano");
+  $("m-fija").setAttribute("aria-pressed", mode === "fija");
+  $("m-mano").setAttribute("aria-pressed", mode === "mano");
+  $("modehint").textContent = mode === "fija"
+    ? "Cámara fija: apoya el dispositivo sin moverlo. Cada coche que cruce la franja central cuenta un paso, también en cada vuelta."
+    : "Cámara en mano: reconoce los coches y cuenta cada uno una sola vez mientras siga a la vista.";
+  if (user && cam.on) { camStop(); camStart(false); }
+}
+
 function setFlag(on) {
   try { on ? sessionStorage.setItem(CAM_FLAG, String(Date.now())) : sessionStorage.removeItem(CAM_FLAG); } catch (e) {}
 }
@@ -813,7 +967,7 @@ async function camStart(auto) {
   v.muted = true; v.setAttribute("playsinline", ""); v.setAttribute("autoplay", "");
   v.srcObject = stream;
   cam.on = true; cam.fails = 0; tracks.length = 0;
-  cam.status = "Cámara encendida. Preparando el detector de coches… · v" + VERSION;
+  cam.status = (mode === "fija" ? "Cámara encendida. Calibrando…" : "Cámara encendida. Preparando el detector de coches…") + " · v" + VERSION;
   cam.n = 0; cam.rate = 0; cam.t0 = performance.now(); cam.tLog = 0;
   $("camwrap").hidden = false;
   btn.textContent = "Parar cámara";
@@ -821,6 +975,7 @@ async function camStart(auto) {
   btn.disabled = false;
   try { await v.play(); } catch (e) { dlog("fallo play " + errText(e)); }
   dlog("cámara abierta, vídeo " + v.videoWidth + "x" + v.videoHeight);
+  if (mode === "fija") { gateReset(); release(); gateLoop(run); return; }
   if (!cam.model) {
     try { cam.model = await loadModel(); }
     catch (e) {
@@ -901,6 +1056,11 @@ function start(data) {
   $("cam").addEventListener("click", () => cam.on ? camStop() : camStart(false));
   addEventListener("pagehide", () => { if (cam.on) camStop(); });
   document.addEventListener("visibilitychange", () => { if (document.hidden && cam.on) camStop(); });
+  $("m-fija").addEventListener("click", () => setMode("fija", true));
+  $("m-mano").addEventListener("click", () => setMode("mano", true));
+  let saved = null;
+  try { saved = localStorage.getItem(MODE_KEY); } catch (e) {}
+  setMode(saved || "fija", false);
   $("photo").addEventListener("click", () => $("file").click());
   $("file").addEventListener("change", e => {
     const f = e.target.files && e.target.files[0];

@@ -4,8 +4,10 @@ Página para el móvil que cuenta los coches de cada color.
 
 **Abrir la app:** https://ema2016git.github.io/contador-coches/
 
-- **Cámara en directo:** se enciende la cámara, se apunta a los coches y el propio móvil los detecta,
-  los sigue para no contarlos dos veces y los suma por color.
+- **Cámara fija (por defecto):** con el dispositivo quieto, cada coche que cruza la franja central
+  cuenta un paso y se suma por su color. Sirve para coches rápidos, pequeños o de juguete, y cuenta cada vuelta.
+- **Cámara en mano:** el propio dispositivo reconoce los coches, los sigue para no contarlos dos veces
+  y los suma por color.
 - **Foto:** alternativa cuando la cámara no está disponible.
 - **A mano:** tocar un color suma un coche; el botón "−" resta uno.
 
