@@ -253,7 +253,7 @@ h1 {
 <div class="app">
   <header class="head">
     <div class="head-row">
-      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v8</span></h1>
+      <h1>Coches por color <span id="ver" style="font-size:13px;letter-spacing:0;text-transform:none;opacity:.8">v9</span></h1>
       <div class="total" aria-live="polite"><span id="total">0</span><small id="total-label">coches</small></div>
     </div>
     <div class="bar" id="bar" role="img" aria-label="Reparto por colores"></div>
@@ -458,7 +458,7 @@ function reset() {
 
 /* ---------- Detección en el dispositivo ---------- */
 /* El modelo COCO-SSD encuentra los coches en la imagen; el color sale de los píxeles de la carrocería. */
-const VERSION = 8;
+const VERSION = 9;
 const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
 const LIBS = [
   ["tf", ["https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
@@ -629,36 +629,69 @@ function topVote(v) {
   return best;
 }
 
+/* Dónde debería estar ahora un coche seguido, según la velocidad que llevaba. */
+function predict(t, now) {
+  const dt = now - t.seen;
+  return [t.box[0] + t.vx * dt, t.box[1] + t.vy * dt, t.box[2], t.box[3]];
+}
+function countTrack(t) {
+  t.counted = true;
+  t.color = topVote(t.votes);
+  add(t.color);
+  flash("Coche " + NAME[t.color] + " contado.", 2000);
+}
+
+/* Empareja cada detección con el coche seguido más cercano a su posición prevista.
+   El margen es amplio para no perder coches que avanzan mucho entre dos análisis. */
 function updateTracks(dets, now) {
   const pairs = [];
-  tracks.forEach((t, ti) => dets.forEach((d, di) => {
-    const s = iou(t.box, d.bbox);
-    if (s > 0.2) pairs.push([s, ti, di]);
-    else if (near(t.box, d.bbox)) pairs.push([0.1, ti, di]);
-  }));
-  pairs.sort((a, b) => b[0] - a[0]);
+  tracks.forEach((t, ti) => {
+    const pb = predict(t, now);
+    dets.forEach((d, di) => {
+      const b = d.bbox;
+      const ratio = (b[2] * b[3]) / (pb[2] * pb[3] || 1);
+      if (ratio < 0.35 || ratio > 2.8) return;
+      const s = iou(pb, b);
+      const dist = Math.hypot(pb[0] + pb[2] / 2 - b[0] - b[2] / 2, pb[1] + pb[3] / 2 - b[1] - b[3] / 2);
+      const size = Math.max(pb[2], pb[3], b[2], b[3]);
+      if (s > 0.1 || dist < 1.5 * size) pairs.push([dist / size - s, ti, di]);
+    });
+  });
+  pairs.sort((a, b) => a[0] - b[0]);
   const usedT = new Set(), usedD = new Set();
   for (const [, ti, di] of pairs) {
     if (usedT.has(ti) || usedD.has(di)) continue;
     usedT.add(ti); usedD.add(di);
-    const t = tracks[ti], c = carColor(wctx, dets[di].bbox);
-    t.box = dets[di].bbox; t.seen = now; t.hits++;
+    const t = tracks[ti], d = dets[di], b = d.bbox, c = carColor(wctx, b);
+    const dt = Math.max(1, now - t.seen);
+    const vx = (b[0] + b[2] / 2 - t.box[0] - t.box[2] / 2) / dt, vy = (b[1] + b[3] / 2 - t.box[1] - t.box[3] / 2) / dt;
+    t.vx = t.hits > 1 ? (t.vx + vx) / 2 : vx;
+    t.vy = t.hits > 1 ? (t.vy + vy) / 2 : vy;
+    t.box = b; t.seen = now; t.hits++;
+    t.score = Math.max(t.score, d.score);
     t.votes[c] = (t.votes[c] || 0) + 1;
-    /* Se cuenta al verlo 3 veces, o 2 si el dispositivo analiza despacio. */
-    if (!t.counted && (t.hits >= 3 || (t.hits >= 2 && now - t.first > 700))) {
-      t.counted = true;
-      t.color = topVote(t.votes);
-      add(t.color);
-      flash("Coche " + NAME[t.color] + " contado.", 2500);
-    }
+    if (!t.counted) countTrack(t);          // visto dos veces: se cuenta ya
   }
   dets.forEach((d, di) => {
     if (usedD.has(di)) return;
     const c = carColor(wctx, d.bbox);
-    tracks.push({ box: d.bbox, first: now, seen: now, hits: 1, votes: { [c]: 1 }, counted: false, color: null });
+    const t = { box: d.bbox, first: now, seen: now, hits: 1, vx: 0, vy: 0, score: d.score,
+                votes: { [c]: 1 }, counted: false, color: null };
+    tracks.push(t);
+    if (d.score >= 0.7) countTrack(t);      // detección clara: se cuenta al primer vistazo
   });
-  const keep = cam.rate && cam.rate < 2 ? 4000 : 2000;   // más margen si analiza despacio
-  for (let i = tracks.length - 1; i >= 0; i--) if (now - tracks[i].seen > keep) tracks.splice(i, 1);
+  for (let i = tracks.length - 1; i >= 0; i--) {
+    const t = tracks[i], gone = now - t.seen;
+    if (gone <= 300) continue;
+    const pb = predict(t, now), cx = pb[0] + pb[2] / 2, cy = pb[1] + pb[3] / 2;
+    const out = cx < -0.3 * work.width || cx > 1.3 * work.width || cy < -0.3 * work.height || cy > 1.3 * work.height;
+    const keep = t.hits > 1 && Math.hypot(t.vx, t.vy) < 0.02 ? 4000 : 1500;   // los parados se recuerdan más tiempo
+    if (gone > keep || out) {
+      /* Un coche que pasó tan rápido que solo se vio una vez también cuenta, si la detección era razonable. */
+      if (!t.counted && t.score >= 0.5) countTrack(t);
+      tracks.splice(i, 1);
+    }
+  }
 }
 
 function drawOverlay(now) {
@@ -705,7 +738,7 @@ async function camLoop(run) {
     if (v.videoWidth) {
       grabFrame(v);
       const minArea = work.width * work.height * 0.004;
-      const raw = await cam.model.detect(work, 20, 0.3);
+      const raw = await cam.model.detect(work, 12, 0.25);
       const dets = raw.filter(d => VEHICLES[d.class] && d.bbox[2] * d.bbox[3] >= minArea);
       if (!cam.on || run !== cam.run) return;
       const now = performance.now();
@@ -720,7 +753,7 @@ async function camLoop(run) {
       cam.fails = 0;
       cam.n++;
       if (now - cam.t0 >= 1000) { cam.rate = Math.round(cam.n * 10000 / (now - cam.t0)) / 10; cam.n = 0; cam.t0 = now; }
-      cam.status = "Cámara encendida · coches a la vista: " + dets.length + " · v" + VERSION;
+      cam.status = "Cámara encendida · coches a la vista: " + dets.length + " · " + cam.rate + " análisis/s · v" + VERSION;
     } else {
       cam.status = "Esperando la imagen de la cámara… · v" + VERSION;
     }
@@ -729,7 +762,7 @@ async function camLoop(run) {
     dlog("fallo en bucle " + errText(e), true);
     if (++cam.fails >= 8) { camStop("La detección ha fallado: " + errText(e) + " · v" + VERSION); return; }
   }
-  if (cam.on && run === cam.run) setTimeout(() => camLoop(run), 40);
+  if (cam.on && run === cam.run) setTimeout(() => camLoop(run), 0);
 }
 
 function setFlag(on) {
@@ -747,7 +780,7 @@ async function openCamera() {
   const md = navigator.mediaDevices;
   if (!md || !md.getUserMedia) throw Object.assign(new Error("este navegador no da acceso a la cámara"), { name: "NotFoundError" });
   try {
-    return await md.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false });
+    return await md.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, frameRate: { ideal: 60 } }, audio: false });
   } catch (e) {
     if (e && e.name === "NotAllowedError") throw e;
     dlog("reintento cámara sin opciones: " + errText(e));
