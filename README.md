@@ -2,12 +2,26 @@
 
 Página para el móvil que cuenta los coches de cada color.
 
-- **Cámara en directo:** se enciende la cámara, se apunta a los coches y se van sumando solos por color.
+- **Cámara en directo:** se enciende la cámara, se apunta a los coches y el propio móvil los detecta,
+  los sigue para no contarlos dos veces y los suma por color.
 - **Foto:** alternativa cuando la cámara no está disponible.
 - **A mano:** tocar un color suma un coche; el botón "−" resta uno.
 
-Es un único archivo, `index.html`, pensado para funcionar como artifact de Claude:
-el reconocimiento de los coches lo hace Claude a través de las capacidades `sample`
-(con imágenes) y `camera` de la página. Abierto fuera de ahí, solo funciona el conteo a mano.
+## Cómo funciona
 
-La cuenta se guarda en el navegador del dispositivo (localStorage).
+- La detección se hace en el dispositivo con TensorFlow.js y el modelo COCO-SSD
+  (`ssdlite_mobilenet_v2`), guardado en `model/`. No se envía ninguna imagen a ningún servidor.
+- El color sale de los píxeles de la carrocería, así que puede fallar con sombras, reflejos o de noche.
+- La cuenta se guarda en el navegador del dispositivo (localStorage).
+
+## Probar en local
+
+Hay que servir la carpeta por HTTP (la cámara y el modelo no funcionan abriendo el archivo directamente):
+
+    python -m http.server 8000 --bind 127.0.0.1
+
+## Créditos
+
+El modelo de `model/` es el COCO-SSD de TensorFlow.js (licencia Apache 2.0), descargado de
+`storage.googleapis.com/tfjs-models/savedmodel/ssdlite_mobilenet_v2`. Los archivos de pesos
+se han renombrado con extensión `.bin`.

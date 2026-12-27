@@ -4,11 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Contador de coches por color</title>
-<meta name="claude:search" content="Contador para el móvil que cuenta los coches de cada color. Se enciende la cámara, se apunta a los coches y Claude los va contando solo por color; también se puede contar con una foto o tocar un color para sumar a mano. Muestra el total, una barra con el reparto por colores y permite deshacer, copiar el resumen y poner a cero. También llamado tally counter o conteo de tráfico por color.">
+<meta name="claude:search" content="Contador para el móvil que cuenta los coches de cada color. Se enciende la cámara, se apunta a los coches y el propio móvil los detecta y los va sumando solo por color; también se puede contar con una foto o tocar un color para sumar a mano. Muestra el total, una barra con el reparto por colores y permite deshacer, copiar el resumen y poner a cero. También llamado tally counter o conteo de tráfico por color.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
+<!-- Detección de coches en el propio dispositivo: TensorFlow.js + COCO-SSD, con el modelo en ./model -->
+<script defer src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <style>
-/* Idea: señal de carretera. Cabecera con el total y el reparto, rejilla de teclas grandes por color, barra de acciones abajo. */
+/* Idea: señal de carretera. Cabecera con el total y el reparto, cámara, rejilla de teclas por color, barra de acciones abajo. */
 :root {
   --bg: #e9eaec;
   --surface: #ffffff;
@@ -126,9 +129,10 @@ h1 {
 .photo:disabled { opacity: .6; cursor: progress; }
 .photo.alt { background: var(--surface); color: var(--ink); border: 1px solid var(--line); }
 .photo.on { background: var(--ink); color: var(--bg); }
-.cam { position: relative; border-radius: 10px; overflow: hidden; background: #000; }
+.cam { position: relative; height: 230px; border-radius: 10px; overflow: hidden; background: #000; }
 .cam[hidden] { display: none; }
-.cam video { display: block; width: 100%; height: 190px; object-fit: cover; }
+.cam video, .cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cam video { object-fit: cover; }
 .live {
   position: absolute; top: 8px; left: 8px;
   display: flex; align-items: center; gap: 6px;
@@ -137,7 +141,6 @@ h1 {
   font-size: 13px; font-weight: 600;
 }
 .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #ff4336; }
-.live.look::before { background: var(--accent); }
 
 /* Rejilla de colores */
 .grid {
@@ -168,9 +171,8 @@ h1 {
   transition: transform .08s ease;
 }
 .add:active { transform: scale(.97); }
-.add svg { width: 64px; height: 28px; grid-column: 1; align-self: start; }
 /* El coche se dibuja con <use>: el color llega por herencia desde el svg. */
-.add svg { fill: var(--c); stroke: var(--muted); stroke-width: 1; }
+.add svg { width: 64px; height: 28px; grid-column: 1; align-self: start; fill: var(--c); stroke: var(--muted); stroke-width: 1; }
 .tile.otro .add svg { fill: var(--surface); stroke-dasharray: 3 2; }
 .tile.otro .add { border-left-style: dashed; border-left-color: var(--muted); }
 .name { grid-column: 1; font-weight: 600; font-size: 17px; }
@@ -233,7 +235,7 @@ h1 {
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="car" viewBox="0 0 64 28">
-    <path class="body" d="M4 20v-5q0-3 4-4l8-2 6-6q1-1 3-1h16q2 0 3 1l7 6 8 2q3 1 3 4v5q0 1-1 1h-4a6 6 0 0 0-12 0H27a6 6 0 0 0-12 0H5q-1 0-1-1z"/>
+    <path d="M4 20v-5q0-3 4-4l8-2 6-6q1-1 3-1h16q2 0 3 1l7 6 8 2q3 1 3 4v5q0 1-1 1h-4a6 6 0 0 0-12 0H27a6 6 0 0 0-12 0H5q-1 0-1-1z"/>
     <path d="M25 5h6v5H20zM34 5h7l5 5H34z" fill="rgba(20,24,30,.45)" stroke="none"/>
     <circle cx="21" cy="21" r="4.5" fill="#111" stroke="#9aa0a7" stroke-width="1.5" stroke-dasharray="none"/>
     <circle cx="51" cy="21" r="4.5" fill="#111" stroke="#9aa0a7" stroke-width="1.5" stroke-dasharray="none"/>
@@ -250,7 +252,8 @@ h1 {
     <p class="hint" id="hint">Enciende la cámara, apunta a los coches y se cuentan solos.</p>
     <div class="cam" id="camwrap" hidden>
       <video id="video" playsinline muted></video>
-      <span class="live" id="live">Contando</span>
+      <canvas id="overlay" aria-hidden="true"></canvas>
+      <span class="live">Contando</span>
     </div>
     <button type="button" class="photo" id="cam">Encender cámara</button>
     <button type="button" class="photo alt" id="photo" hidden>Contar con una foto</button>
@@ -280,6 +283,7 @@ const COLORS = [
   { id: "marron",   name: "Marrón",   hex: "#6e4a2e" },
   { id: "otro",     name: "Otro",     hex: "#9aa0a7" }
 ];
+const NAME = Object.fromEntries(COLORS.map(c => [c.id, c.name.toLowerCase()]));
 const KEY = "contador-coches-v1";
 const $ = id => document.getElementById(id);
 
@@ -287,6 +291,7 @@ let state = { counts: {}, log: [] };
 const els = {};
 let hintTimer = 0, resetTimer = 0;
 
+/* ---------- Estado y guardado ---------- */
 function clean(d) {
   const s = { counts: {}, log: [] };
   for (const c of COLORS) s.counts[c.id] = Math.max(0, Math.floor(Number(d?.counts?.[c.id]) || 0));
@@ -302,6 +307,7 @@ function load() {
   try { return JSON.parse(localStorage.getItem(KEY)); } catch (e) { return null; }
 }
 
+/* ---------- Interfaz ---------- */
 function build() {
   const grid = $("grid");
   for (const c of COLORS) {
@@ -309,12 +315,12 @@ function build() {
     tile.className = "tile" + (c.id === "otro" ? " otro" : "");
     tile.style.setProperty("--c", c.hex);
     tile.innerHTML =
-      '<button type="button" class="add" aria-label="Sumar un coche ' + c.name.toLowerCase() + '">' +
+      '<button type="button" class="add" aria-label="Sumar un coche ' + NAME[c.id] + '">' +
         '<svg aria-hidden="true"><use href="#car"/></svg>' +
         '<span class="name">' + c.name + '</span>' +
         '<span class="num">0</span>' +
       '</button>' +
-      '<button type="button" class="sub" aria-label="Restar un coche ' + c.name.toLowerCase() + '">−</button>';
+      '<button type="button" class="sub" aria-label="Restar un coche ' + NAME[c.id] + '">−</button>';
     tile.querySelector(".add").addEventListener("click", () => add(c.id));
     tile.querySelector(".sub").addEventListener("click", () => sub(c.id));
     grid.appendChild(tile);
@@ -360,218 +366,18 @@ function defaultHint() {
   if (!t) { $("hint").textContent = "Enciende la cámara, apunta a los coches y se cuentan solos."; return; }
   const top = COLORS.slice().sort((a, b) => state.counts[b.id] - state.counts[a.id])[0];
   const pct = Math.round(state.counts[top.id] * 100 / t);
-  $("hint").textContent = "El más visto: " + top.name.toLowerCase() + ", " + pct + " % del total.";
+  $("hint").textContent = "El más visto: " + NAME[top.id] + ", " + pct + " % del total.";
 }
 function flash(msg, ms) {
   $("hint").textContent = msg;
   clearTimeout(hintTimer);
   hintTimer = setTimeout(() => { hintTimer = 0; defaultHint(); }, ms || 2200);
 }
-
-/* Conteo automático: se envía la foto a Claude y devuelve cuántos coches hay de cada color. */
-const PROMPT =
-  "Cuenta los coches que se ven en la foto (turismos, todoterrenos y furgonetas; no motos, bicis, camiones ni autobuses). " +
-  "Cuenta cada vehículo una sola vez, también los que se ven parcialmente si se distingue su color. " +
-  "Clasifica cada uno por el color principal de su carrocería en una de estas claves: " +
-  COLORS.map(c => c.id).join(", ") + ". Usa \"otro\" si no encaja en ninguna. " +
-  "Responde solo con un objeto JSON con esas claves y un número entero en cada una, 0 si no hay ninguno. " +
-  "Si no hay coches, todas a 0.";
-
-function shrink(file) {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => {
-      const k = Math.min(1, 1568 / Math.max(img.width, img.height));
-      const cv = document.createElement("canvas");
-      cv.width = Math.round(img.width * k);
-      cv.height = Math.round(img.height * k);
-      cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
-      URL.revokeObjectURL(url);
-      cv.toBlob(b => b ? resolve(b) : reject(new Error("blob")), "image/jpeg", 0.85);
-    };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("img")); };
-    img.src = url;
-  });
-}
-
-/* Cámara en directo: cada pocos segundos se compara el fotograma actual con el anterior
-   y solo se suman los coches nuevos, para no contar dos veces el mismo. */
-const RULES =
-  "Cuentan turismos, todoterrenos y furgonetas; no motos, bicis, camiones ni autobuses. " +
-  "Clasifica cada uno por el color principal de su carrocería en una de estas claves: " +
-  COLORS.map(c => c.id).join(", ") + ". Usa \"otro\" si no encaja en ninguna. " +
-  "Responde solo con un objeto JSON con esas claves y un número entero en cada una, 0 si no hay ninguno.";
-const PROMPT_FIRST = "Cuenta los coches que se ven en este fotograma de cámara, cada uno una sola vez. " + RULES;
-const PROMPT_NEW =
-  "Son dos fotogramas seguidos de la misma cámara: el primero es el anterior y el segundo el actual. " +
-  "Cuenta solo los coches del segundo fotograma que NO aparecen en el primero, es decir, los que han entrado nuevos en la imagen. " +
-  "Un coche que ya estaba en el primero no se cuenta, aunque se haya movido o la cámara haya cambiado un poco de encuadre. " +
-  "Si no hay coches nuevos, todas las claves a 0. " + RULES;
-
-const cam = { on: false, stream: null, timer: 0, sample: null, prevBlob: null, prevSig: null, fails: 0 };
-
-function applyCounts(res) {
-  const batch = {};
-  let n = 0;
-  for (const c of COLORS) {
-    const v = Math.min(500, Math.max(0, Math.floor(Number(res && res[c.id]) || 0)));
-    if (v) { batch[c.id] = v; n += v; }
-  }
-  if (!n) return 0;
-  for (const id in batch) state.counts[id] += batch[id];
-  state.log.push({ batch });
-  if (state.log.length > 500) state.log.shift();
-  buzz(); disarm(); save(); render();
-  const parts = COLORS.filter(c => batch[c.id]).map(c => batch[c.id] + " " + c.name.toLowerCase());
-  flash("Sumados " + n + (n === 1 ? " coche: " : " coches: ") + parts.join(", ") + ".", 5000);
-  return n;
-}
-
-function frameSig(video) {
-  const cv = document.createElement("canvas");
-  cv.width = 16; cv.height = 12;
-  const cx = cv.getContext("2d", { willReadFrequently: true });
-  cx.drawImage(video, 0, 0, 16, 12);
-  const d = cx.getImageData(0, 0, 16, 12).data, sig = [];
-  for (let i = 0; i < d.length; i += 4) sig.push((d[i] + d[i + 1] + d[i + 2]) / 3);
-  return sig;
-}
-function sigChanged(a, b) {
-  if (!a) return true;
-  let s = 0;
-  for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]);
-  return s / a.length > 8;
-}
-function frameBlob(video) {
-  const k = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight));
-  const cv = document.createElement("canvas");
-  cv.width = Math.round(video.videoWidth * k);
-  cv.height = Math.round(video.videoHeight * k);
-  cv.getContext("2d").drawImage(video, 0, 0, cv.width, cv.height);
-  return new Promise((resolve, reject) =>
-    cv.toBlob(b => b ? resolve(b) : reject(new Error("blob")), "image/jpeg", 0.8));
-}
-
-function camFallback(msg) {
-  $("photo").hidden = false;
-  flash(msg, 9000);
-}
-
-async function camStart() {
-  const btn = $("cam");
-  btn.disabled = true;
-  try {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("no-camera");
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false
-    });
-    cam.stream = stream;
-    const v = $("video");
-    v.srcObject = stream;
-    try { await v.play(); } catch (e) {}
-    cam.on = true; cam.prevBlob = null; cam.prevSig = null; cam.fails = 0;
-    $("camwrap").hidden = false;
-    btn.textContent = "Parar cámara";
-    btn.classList.add("on");
-    clearTimeout(hintTimer); hintTimer = 0; defaultHint();
-    cam.timer = setTimeout(camTick, 900);
-  } catch (e) {
-    camFallback("No se pudo abrir la cámara. Si acabas de dar permiso, toca otra vez; si no, aquí no está disponible y puedes contar con una foto.");
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-function camStop(msg) {
-  cam.on = false;
-  clearTimeout(cam.timer);
-  if (cam.stream) cam.stream.getTracks().forEach(t => t.stop());
-  cam.stream = null;
-  $("video").srcObject = null;
-  $("camwrap").hidden = true;
-  $("cam").textContent = "Encender cámara";
-  $("cam").classList.remove("on");
-  if (msg) flash(msg, 7000); else if (!hintTimer) defaultHint();
-}
-
-async function camTick() {
-  if (!cam.on) return;
-  const live = $("live");
-  try {
-    if (!cam.sample) {
-      const use = window.claude && window.claude.use;
-      cam.sample = use ? await use("sample") : null;
-      const lim = cam.sample ? await cam.sample.limits() : null;
-      if (!lim || !lim.images) { cam.sample = null; camStop("El conteo automático no está disponible aquí. Puedes contar tocando los colores."); return; }
-    }
-    const v = $("video");
-    if (cam.on && v.videoWidth) {
-      const sig = frameSig(v);
-      if (sigChanged(cam.prevSig, sig)) {
-        const blob = await frameBlob(v);
-        live.textContent = "Mirando"; live.classList.add("look");
-        const res = await cam.sample.json(cam.prevBlob ? PROMPT_NEW : PROMPT_FIRST, {
-          images: cam.prevBlob ? [cam.prevBlob, blob] : [blob], modelTier: "default", cache: false
-        });
-        if (!cam.on) return;
-        applyCounts(res);
-        cam.prevBlob = blob; cam.prevSig = sig; cam.fails = 0;
-      }
-    }
-  } catch (e) {
-    const code = e && e.code;
-    if (code === "rate_limited") { camStop("Has llegado al límite de uso por ahora. Espera un poco y enciende la cámara otra vez."); return; }
-    if (code === "not_granted") { camStop("Sin permiso para analizar la imagen. Puedes contar tocando los colores."); return; }
-    if (++cam.fails >= 3) { camStop("No se pudo analizar la imagen. Prueba a encender la cámara otra vez."); return; }
-  } finally {
-    live.textContent = "Contando"; live.classList.remove("look");
-  }
-  if (cam.on) cam.timer = setTimeout(camTick, 2500);
-}
-
-let busy = false;
-function setBusy(on) {
-  busy = on;
-  $("photo").disabled = on;
-  $("photo").textContent = on ? "Contando coches…" : "Contar con una foto";
-}
-
-async function countPhoto(file) {
-  if (busy || !file) return;
-  setBusy(true);
+function hold(msg) {            // mensaje fijo hasta el siguiente flash o defaultHint
   clearTimeout(hintTimer); hintTimer = 1;
-  $("hint").textContent = "Mirando la foto, tarda unos segundos.";
-  try {
-    const use = window.claude && window.claude.use;
-    const sample = use ? await use("sample") : null;
-    if (!sample) { flash("El conteo automático no está disponible aquí. Puedes contar tocando los colores.", 6000); return; }
-    const lim = await sample.limits();
-    if (!lim || !lim.images) { flash("Aquí no se pueden analizar fotos. Puedes contar tocando los colores.", 6000); return; }
-    const blob = await shrink(file);
-    const res = await sample.json(PROMPT, { images: [blob], modelTier: "default", cache: false });
-    const batch = {};
-    let n = 0;
-    for (const c of COLORS) {
-      const v = Math.min(500, Math.max(0, Math.floor(Number(res && res[c.id]) || 0)));
-      if (v) { batch[c.id] = v; n += v; }
-    }
-    if (!n) { flash("No he visto ningún coche en la foto.", 5000); return; }
-    for (const id in batch) state.counts[id] += batch[id];
-    state.log.push({ batch });
-    if (state.log.length > 500) state.log.shift();
-    buzz(); disarm(); save(); render();
-    const parts = COLORS.filter(c => batch[c.id]).map(c => batch[c.id] + " " + c.name.toLowerCase());
-    flash("Sumados " + n + (n === 1 ? " coche: " : " coches: ") + parts.join(", ") + ".", 8000);
-  } catch (e) {
-    const code = e && e.code;
-    if (code === "rate_limited") flash("Demasiadas fotos seguidas. Espera un poco y prueba otra vez.", 6000);
-    else if (code === "not_granted") flash("Sin permiso para analizar fotos. Puedes contar tocando los colores.", 6000);
-    else flash("No se pudo contar esta foto. Prueba con otra.", 6000);
-  } finally {
-    setBusy(false);
-  }
+  $("hint").textContent = msg;
 }
+function release() { clearTimeout(hintTimer); hintTimer = 0; defaultHint(); }
 
 function buzz() { try { navigator.vibrate && navigator.vibrate(12); } catch (e) {} }
 
@@ -602,9 +408,8 @@ function undo() {
     return;
   }
   state.counts[id] = Math.max(0, state.counts[id] - 1);
-  const name = COLORS.find(c => c.id === id).name.toLowerCase();
   disarm(); save(); render(id);
-  flash("Quitado un coche " + name + ".");
+  flash("Quitado un coche " + NAME[id] + ".");
 }
 
 function summary() {
@@ -637,10 +442,276 @@ function reset() {
     return;
   }
   state = clean(null);
+  tracks.length = 0;
   disarm(); save(); render();
   flash("Contador a cero.");
 }
 
+/* ---------- Detección en el dispositivo ---------- */
+/* El modelo COCO-SSD encuentra los coches en la imagen; el color sale de los píxeles de la carrocería. */
+const VEHICLES = { car: 1, truck: 1 };   // "truck" cubre furgonetas y todoterrenos grandes
+let modelPromise = null;
+
+function loadModel() {
+  if (!modelPromise) {
+    modelPromise = (async () => {
+      for (let i = 0; i < 100 && !(window.tf && window.cocoSsd); i++) await new Promise(r => setTimeout(r, 150));
+      if (!(window.tf && window.cocoSsd)) throw new Error("libs");
+      await tf.ready();
+      return cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: "model/model.json" });
+    })();
+    modelPromise.catch(() => { modelPromise = null; });
+  }
+  return modelPromise;
+}
+
+function rgbToHsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  let h = 0;
+  if (d) {
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+  }
+  return [h, max ? d / max : 0, max];
+}
+function pixelColor(r, g, b) {
+  const [h, s, v] = rgbToHsv(r, g, b);
+  if (v < 0.17) return "negro";
+  if (s < 0.2) return v < 0.33 ? "negro" : v < 0.55 ? "gris" : v < 0.85 ? "plata" : "blanco";
+  if (h < 14 || h >= 340) return v < 0.35 && s < 0.5 ? "marron" : "rojo";
+  if (h < 42) return v < 0.6 ? "marron" : "naranja";
+  if (h < 70) return v < 0.45 ? "marron" : "amarillo";
+  if (h < 170) return "verde";
+  if (h < 262) return "azul";
+  return "otro";
+}
+const CHROMA = { rojo: 1, azul: 1, verde: 1, amarillo: 1, naranja: 1, marron: 1, otro: 1 };
+
+/* Color de un coche: franja central de su recuadro (puertas y capó, sin ruedas ni cielo). */
+function carColor(ctx, box) {
+  const [x, y, w, h] = box;
+  const x0 = Math.max(0, Math.floor(x + w * 0.22)), y0 = Math.max(0, Math.floor(y + h * 0.38));
+  const rw = Math.max(2, Math.floor(w * 0.56)), rh = Math.max(2, Math.floor(h * 0.3));
+  const cw = Math.min(rw, ctx.canvas.width - x0), ch = Math.min(rh, ctx.canvas.height - y0);
+  if (cw < 2 || ch < 2) return "otro";
+  const d = ctx.getImageData(x0, y0, cw, ch).data;
+  const step = Math.max(1, Math.floor(Math.sqrt(cw * ch / 500)));
+  const votes = {};
+  let n = 0, chroma = 0;
+  for (let j = 0; j < ch; j += step) for (let i = 0; i < cw; i += step) {
+    const p = (j * cw + i) * 4;
+    const c = pixelColor(d[p], d[p + 1], d[p + 2]);
+    votes[c] = (votes[c] || 0) + 1; n++;
+    if (CHROMA[c]) chroma++;
+  }
+  const useChroma = chroma / n >= 0.3;
+  let best = "otro", bv = -1;
+  for (const c in votes) if (!!CHROMA[c] === useChroma && votes[c] > bv) { best = c; bv = votes[c]; }
+  return best;
+}
+
+/* ---------- Cámara en directo con seguimiento ---------- */
+/* Cada coche detectado se sigue de un fotograma al siguiente y se suma una sola vez. */
+const cam = { on: false, stream: null, model: null, fails: 0 };
+const tracks = [];
+const work = document.createElement("canvas");
+const wctx = work.getContext("2d", { willReadFrequently: true });
+
+function iou(a, b) {
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[0] + a[2], b[0] + b[2]), y2 = Math.min(a[1] + a[3], b[1] + b[3]);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  return inter / (a[2] * a[3] + b[2] * b[3] - inter || 1);
+}
+function near(a, b) {
+  const dx = a[0] + a[2] / 2 - b[0] - b[2] / 2, dy = a[1] + a[3] / 2 - b[1] - b[3] / 2;
+  const ratio = (a[2] * a[3]) / (b[2] * b[3] || 1);
+  return Math.hypot(dx, dy) < 0.6 * Math.max(a[2], a[3]) && ratio > 0.45 && ratio < 2.2;
+}
+function topVote(v) {
+  let best = "otro", bv = -1;
+  for (const c in v) if (v[c] > bv) { best = c; bv = v[c]; }
+  return best;
+}
+
+function updateTracks(dets, now) {
+  const pairs = [];
+  tracks.forEach((t, ti) => dets.forEach((d, di) => {
+    const s = iou(t.box, d.bbox);
+    if (s > 0.2) pairs.push([s, ti, di]);
+    else if (near(t.box, d.bbox)) pairs.push([0.1, ti, di]);
+  }));
+  pairs.sort((a, b) => b[0] - a[0]);
+  const usedT = new Set(), usedD = new Set();
+  for (const [, ti, di] of pairs) {
+    if (usedT.has(ti) || usedD.has(di)) continue;
+    usedT.add(ti); usedD.add(di);
+    const t = tracks[ti], c = carColor(wctx, dets[di].bbox);
+    t.box = dets[di].bbox; t.seen = now; t.hits++;
+    t.votes[c] = (t.votes[c] || 0) + 1;
+    if (!t.counted && t.hits >= 3) {
+      t.counted = true;
+      t.color = topVote(t.votes);
+      add(t.color);
+      flash("Coche " + NAME[t.color] + " contado.", 2500);
+    }
+  }
+  dets.forEach((d, di) => {
+    if (usedD.has(di)) return;
+    const c = carColor(wctx, d.bbox);
+    tracks.push({ box: d.bbox, seen: now, hits: 1, votes: { [c]: 1 }, counted: false, color: null });
+  });
+  for (let i = tracks.length - 1; i >= 0; i--) if (now - tracks[i].seen > 2000) tracks.splice(i, 1);
+}
+
+function drawOverlay(now) {
+  const cv = $("overlay"), cx = cv.getContext("2d");
+  if (cv.width !== work.width || cv.height !== work.height) { cv.width = work.width; cv.height = work.height; }
+  cx.clearRect(0, 0, cv.width, cv.height);
+  cx.font = "600 15px Barlow, sans-serif";
+  cx.textBaseline = "top";
+  for (const t of tracks) {
+    if (now - t.seen > 400) continue;
+    const [x, y, w, h] = t.box;
+    cx.lineWidth = 3;
+    cx.setLineDash(t.counted ? [] : [6, 5]);
+    cx.strokeStyle = "#f2c318";
+    cx.strokeRect(x, y, w, h);
+    if (t.counted) {
+      const label = NAME[t.color];
+      const tw = cx.measureText(label).width + 10;
+      cx.fillStyle = "#f2c318";
+      cx.fillRect(x, Math.max(0, y - 20), tw, 20);
+      cx.fillStyle = "#1b1d21";
+      cx.fillText(label, x + 5, Math.max(0, y - 20) + 3);
+    }
+  }
+}
+
+/* Copia al lienzo de trabajo justo la parte del vídeo que se ve en pantalla. */
+function grabFrame(v) {
+  const wrap = $("camwrap");
+  const aspect = wrap.clientWidth / wrap.clientHeight || 1.6;
+  const W = 480, H = Math.round(W / aspect);
+  if (work.width !== W || work.height !== H) { work.width = W; work.height = H; }
+  let sw = v.videoWidth, sh = v.videoHeight, sx = 0, sy = 0;
+  if (sw / sh > aspect) { sw = sh * aspect; sx = (v.videoWidth - sw) / 2; }
+  else { sh = sw / aspect; sy = (v.videoHeight - sh) / 2; }
+  wctx.drawImage(v, sx, sy, sw, sh, 0, 0, W, H);
+}
+
+async function camLoop() {
+  if (!cam.on) return;
+  const v = $("video");
+  try {
+    if (v.videoWidth) {
+      grabFrame(v);
+      const minArea = work.width * work.height * 0.008;
+      const dets = (await cam.model.detect(work, 20, 0.45))
+        .filter(d => VEHICLES[d.class] && d.bbox[2] * d.bbox[3] >= minArea);
+      if (!cam.on) return;
+      const now = performance.now();
+      updateTracks(dets, now);
+      drawOverlay(now);
+      cam.fails = 0;
+    }
+  } catch (e) {
+    if (++cam.fails >= 5) { camStop("La detección ha fallado. Prueba a encender la cámara otra vez."); return; }
+  }
+  if (cam.on) setTimeout(camLoop, 40);
+}
+
+async function camStart() {
+  const btn = $("cam");
+  btn.disabled = true;
+  try {
+    hold("Cargando el detector de coches. La primera vez tarda un poco.");
+    try { cam.model = await loadModel(); }
+    catch (e) { flash("No se pudo cargar el detector de coches. Revisa la conexión y prueba otra vez.", 8000); return; }
+    let stream;
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("no-camera");
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } }, audio: false
+      });
+    } catch (e) {
+      $("photo").hidden = false;
+      flash("No se pudo abrir la cámara. Si acabas de dar permiso, toca otra vez; si no, aquí no está disponible y puedes contar con una foto.", 9000);
+      return;
+    }
+    cam.stream = stream;
+    const v = $("video");
+    v.srcObject = stream;
+    try { await v.play(); } catch (e) {}
+    cam.on = true; cam.fails = 0; tracks.length = 0;
+    $("camwrap").hidden = false;
+    btn.textContent = "Parar cámara";
+    btn.classList.add("on");
+    release();
+    camLoop();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function camStop(msg) {
+  cam.on = false;
+  if (cam.stream) cam.stream.getTracks().forEach(t => t.stop());
+  cam.stream = null;
+  tracks.length = 0;
+  $("video").srcObject = null;
+  $("camwrap").hidden = true;
+  $("cam").textContent = "Encender cámara";
+  $("cam").classList.remove("on");
+  if (msg) flash(msg, 7000); else release();
+}
+
+/* ---------- Foto (cuando no hay cámara en directo) ---------- */
+let busy = false;
+async function countPhoto(file) {
+  if (busy || !file) return;
+  busy = true;
+  $("photo").disabled = true;
+  $("photo").textContent = "Contando coches…";
+  hold("Mirando la foto.");
+  try {
+    const model = await loadModel();
+    const url = URL.createObjectURL(file);
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i); i.onerror = () => rej(new Error("img"));
+      i.src = url;
+    });
+    const k = Math.min(1, 1024 / Math.max(img.width, img.height));
+    const cv = document.createElement("canvas");
+    cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+    const cx = cv.getContext("2d", { willReadFrequently: true });
+    cx.drawImage(img, 0, 0, cv.width, cv.height);
+    URL.revokeObjectURL(url);
+    const dets = (await model.detect(cv, 50, 0.4)).filter(d => VEHICLES[d.class]);
+    const batch = {};
+    for (const d of dets) { const c = carColor(cx, d.bbox); batch[c] = (batch[c] || 0) + 1; }
+    const n = dets.length;
+    if (!n) { flash("No he visto ningún coche en la foto.", 5000); return; }
+    for (const id in batch) state.counts[id] += batch[id];
+    state.log.push({ batch });
+    if (state.log.length > 500) state.log.shift();
+    buzz(); disarm(); save(); render();
+    const parts = COLORS.filter(c => batch[c.id]).map(c => batch[c.id] + " " + NAME[c.id]);
+    flash("Sumados " + n + (n === 1 ? " coche: " : " coches: ") + parts.join(", ") + ".", 8000);
+  } catch (e) {
+    flash("No se pudo contar esta foto. Prueba con otra.", 6000);
+  } finally {
+    busy = false;
+    $("photo").disabled = false;
+    $("photo").textContent = "Contar con una foto";
+  }
+}
+
+/* ---------- Arranque ---------- */
 function start(data) {
   const fromHot = data && data.counts ? data : null;
   state = clean(fromHot || load());
